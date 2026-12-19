@@ -290,8 +290,7 @@ module.exports = {
   },
   getAllInvoices(){
     return [...data.invoices]
-      .sort((a,b)=> (a.date<b.date?1:-1))
-      .slice(0,100)
+      .sort((a,b)=> String(b.date || "").localeCompare(String(a.date || "")) || Number(b.id) - Number(a.id))
       .map(i=>({
         ...i,
         customer_name: (i.customer_id==null)
@@ -372,27 +371,67 @@ module.exports = {
 
   // Ledger
   getLedger(customerId, startDate, endDate){
-    const isWalkin = customerId===null || customerId===undefined || String(customerId)==='walkin' || Number.isNaN(Number(customerId));
+    const isWalkin = customerId == null || String(customerId) === 'walkin' || Number.isNaN(Number(customerId));
     const cid = isWalkin ? null : Number(customerId);
-    const invs = (data.invoices||[]).filter(i=> i.customer_id===cid && (!startDate || i.date>=startDate) && (!endDate || i.date<=endDate));
-    const pays = (data.payments||[]).filter(p=> p.customer_id===cid && (!startDate || p.date>=startDate) && (!endDate || p.date<=endDate));
-    const invoices = invs.map(i=>({ date:i.date, type:'invoice', ref:i.invoice_no, amount:i.total }));
-    const payments = pays.map(p=>({ date:p.date, type:'payment', ref:String(p.id), amount:p.amount }));
-    const all = invoices.concat(payments).sort((a,b)=> a.date.localeCompare(b.date));
-    // Include previous balance as starting balance
-    let prevBalance = 0;
-    if (cid !== null) {
-      const cust = (data.customers||[]).find(c => c.id === cid);
-      prevBalance = Number(cust?.previous_balance) || 0;
-    }
-    let balance = prevBalance;
-    const rows = all.map(r=>{
-      if (r.type==='invoice'){ balance += r.amount; return { date:r.date, type:r.type, ref:r.ref, debit:r.amount, credit:0, balance }; }
-      balance -= r.amount; return { date:r.date, type:r.type, ref:r.ref, debit:0, credit:r.amount, balance };
+    const belongsToCustomer = id => cid === null ? id == null : id != null && Number(id) === cid;
+    const number = value => {
+      const n = Number(value);
+      return Number.isFinite(n) ? n : 0;
+    };
+    const dateOnly = value => String(value || '').slice(0, 10);
+    const from = dateOnly(startDate);
+    const to = dateOnly(endDate);
+    const storedInvoices = data.invoices || [];
+    const invoiceCustomers = new Map(storedInvoices.map(i => [String(i.id), i.customer_id]));
+    const allInvoices = storedInvoices.filter(i => belongsToCustomer(i.customer_id));
+    // Older linked payments may not carry customer_id; use the linked invoice's
+    // customer when available. Explicit customer IDs remain authoritative.
+    const allPayments = (data.payments || []).filter(p => {
+      const owner = p.customer_id ?? (p.invoice_id != null ? invoiceCustomers.get(String(p.invoice_id)) : null);
+      return belongsToCustomer(owner);
     });
-    const total_billed = invs.reduce((s,i)=>s+(i.total||0),0);
-    const total_paid = pays.reduce((s,p)=>s+(p.amount||0),0);
-    return { rows, total_billed, total_paid, total_due: Math.max(0, prevBalance + total_billed - total_paid), previous_balance: prevBalance };
+    const invoices = allInvoices.map(i => ({
+      id: i.id, date: dateOnly(i.date), type: 'invoice',
+      ref: i.invoice_no || ('INV-' + i.id),
+      amount: number(i.total), method: '', notes: i.notes || '',
+    }));
+    const payments = allPayments.map(p => ({
+      id: p.id, date: dateOnly(p.date), type: 'payment',
+      ref: String(p.id), amount: number(p.amount),
+      method: p.method || '', notes: p.notes || '',
+    }));
+    // Stored dates have no time-of-day; use invoice-before-payment and ID order on ties.
+    const all = invoices.concat(payments).sort((a,b) =>
+      a.date.localeCompare(b.date) ||
+      (a.type === b.type ? number(a.id) - number(b.id) : a.type === 'invoice' ? -1 : 1)
+    );
+    const customer = cid === null ? null : (data.customers || []).find(c => Number(c.id) === cid);
+    const previousBalance = number(customer?.previous_balance);
+    let openingBalance = previousBalance;
+    if (from) {
+      for (const r of all) {
+        if (r.date < from) openingBalance += r.type === 'invoice' ? r.amount : -r.amount;
+      }
+    }
+    const inRange = all.filter(r => (!from || r.date >= from) && (!to || r.date <= to));
+    let balance = openingBalance, totalBilled = 0, totalPaid = 0;
+    const rows = inRange.map(r => {
+      const debit = r.type === 'invoice' ? r.amount : 0;
+      const credit = r.type === 'payment' ? r.amount : 0;
+      totalBilled += debit;
+      totalPaid += credit;
+      balance += debit - credit;
+      return { ...r, debit, credit, balance };
+    });
+    return {
+      rows,
+      total_billed: totalBilled,
+      total_paid: totalPaid,
+      total_due: Math.max(0, balance),
+      previous_balance: previousBalance,
+      opening_balance: openingBalance,
+      closing_balance: balance
+    };
   },
 
   // Dashboard summary
@@ -574,4 +613,3 @@ module.exports = {
     }
   },
 };
-

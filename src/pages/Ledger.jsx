@@ -1,11 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
 
+const money = value => Number(value || 0).toLocaleString('en-PK', {
+  minimumFractionDigits: 2, maximumFractionDigits: 2
+});
+const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, ch => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[ch]));
+const balanceLabel = value => Math.round(Number(value) * 100) < 0 ? 'Advance / Credit' : 'Balance Due';
+
 export default function Ledger(){
   const [customers, setCustomers] = useState([]);
   const [customerCategory, setCustomerCategory] = useState(''); // Walk-in | Individual | Business
   const [selectedCustomer, setSelectedCustomer] = useState('');
   const [period, setPeriod] = useState({ from: '', to: '' });
-  const [ledger, setLedger] = useState(null); // { rows, total_billed, total_paid, total_due }
+  const [ledgerResult, setLedgerResult] = useState({ key: '', data: null, error: '' });
 
   // Payment modal state
   const [payModal, setPayModal] = useState({ open: false, customer: null });
@@ -19,19 +27,42 @@ export default function Ledger(){
     return customers.filter(c=> (c.category||'').toLowerCase() === customerCategory.toLowerCase());
   }, [customers, customerCategory]);
 
-  const loadLedger = async (cid = selectedCustomer, p = period) => {
-    if (!cid && customerCategory!=='Walk-in') { setLedger(null); return; }
-    const idToUse = (customerCategory==='Walk-in') ? 'walkin' : parseInt(cid,10);
-    const res = await window.api.getLedger(idToUse, p.from || null, p.to || null);
-    setLedger(res);
-  };
-
   // Load all customer summaries (and allow reload)
   const [summaries, setSummaries] = useState([]);
   const [summariesVersion, setSummariesVersion] = useState(0);
+  const [summariesLoadedVersion, setSummariesLoadedVersion] = useState(-1);
+  const [summaryError, setSummaryError] = useState('');
+  const summariesRefreshing = summariesLoadedVersion !== summariesVersion;
   const reloadSummaries = () => setSummariesVersion(v => v + 1);
 
+  const activeId = selectedCustomer ? Number(selectedCustomer) : customerCategory === 'Walk-in' ? 'walkin' : null;
+  const hasSelection = activeId !== null;
+  const activeCustomer = selectedCustomer ? customers.find(c => String(c.id) === String(selectedCustomer)) : null;
+  const activeName = activeId === 'walkin' ? 'Walk-in' : (activeCustomer?.name || 'Customer');
+  const rangeInvalid = Boolean(period.from && period.to && period.from > period.to);
+  const ledgerKey = JSON.stringify([activeId, period.from, period.to, summariesVersion]);
+  const ledger = hasSelection && !rangeInvalid && ledgerResult.key === ledgerKey ? ledgerResult.data : null;
+  const ledgerError = ledgerResult.key === ledgerKey ? ledgerResult.error : '';
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!hasSelection || rangeInvalid) return;
+    setLedgerResult({ key: ledgerKey, data: null, error: '' });
+    window.api.getLedger(activeId, period.from || null, period.to || null)
+      .then(result => {
+        if (!cancelled) {
+          if (!result || !Array.isArray(result.rows)) throw new Error('Invalid ledger response');
+          setLedgerResult({ key: ledgerKey, data: result, error: '' });
+        }
+      })
+      .catch(err => {
+        if (!cancelled) setLedgerResult({ key: ledgerKey, data: null, error: err.message || 'Could not load ledger' });
+      });
+    return () => { cancelled = true; };
+  }, [activeId, hasSelection, rangeInvalid, ledgerKey, period.from, period.to]);
+
   useEffect(()=>{
+    let cancelled = false;
     (async () => {
       const arr = [];
       for (const c of customers) {
@@ -39,7 +70,7 @@ export default function Ledger(){
         const prevBalance = Number(c.previous_balance) || 0;
         const billed = l.total_billed || 0;
         const paid = l.total_paid || 0;
-        const due = prevBalance + billed - paid;
+        const due = l.closing_balance ?? (prevBalance + billed - paid);
         arr.push({
           id: c.id,
           name: c.name,
@@ -53,8 +84,18 @@ export default function Ledger(){
       }
       // Sort by due descending so customers with outstanding balances appear first
       arr.sort((a,b) => b.due - a.due);
-      setSummaries(arr);
-    })();
+      if (!cancelled) {
+        setSummaries(arr);
+        setSummariesLoadedVersion(summariesVersion);
+        setSummaryError('');
+      }
+    })().catch(err => {
+      if (!cancelled) {
+        console.error('Unable to load customer summaries', err);
+        setSummaryError(err.message || 'Could not load customer summaries');
+      }
+    });
+    return () => { cancelled = true; };
   }, [customers, summariesVersion]);
 
   // Open payment modal for a customer
@@ -67,7 +108,7 @@ export default function Ledger(){
   // Save payment
   const handleSavePayment = async () => {
     const amt = parseFloat(payForm.amount);
-    if (!amt || amt <= 0) {
+    if (!Number.isFinite(amt) || amt <= 0) {
       alert('Please enter a valid amount');
       return;
     }
@@ -83,7 +124,6 @@ export default function Ledger(){
       });
       // Reload everything so due/paid updates everywhere
       reloadSummaries();
-      if (selectedCustomer) loadLedger();
       closePayModal();
     } catch (err) {
       alert('Failed to save payment: ' + (err.message || err));
@@ -99,36 +139,38 @@ export default function Ledger(){
     if (!cust) return;
     setCustomerCategory(cust.category || 'Individual');
     setSelectedCustomer(String(s.id));
+    setPeriod({ from: '', to: '' });
+    document.getElementById('complete-ledger')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   const exportPDF = () => {
-    if (!selectedCustomer) { alert('Please select a customer first.'); return; }
-    if (!ledger || !Array.isArray(ledger.rows) || ledger.rows.length === 0){ alert('No data to export for this selection.'); return; }
-    const cust = customerCategory==='Walk-in' ? null : customers.find(c=> String(c.id)===String(selectedCustomer));
-    const custName = customerCategory==='Walk-in' ? 'Walk-in' : (cust?.name || 'Customer');
-    const custPhone = cust?.phone || '';
-    const rangeText = (period.from||period.to) ? `${period.from||'Start'} → ${period.to||'End'}` : 'Full history';
+    if (!hasSelection || !ledger) { alert('Please select a customer and wait for the ledger to load.'); return; }
+    const custName = activeName;
+    const custPhone = activeCustomer?.phone || '';
+    const rangeText = (period.from || period.to) ? `${period.from || 'Start'} to ${period.to || 'End'}` : 'Full history';
     const today = new Date().toLocaleDateString('en-PK', { year: 'numeric', month: 'long', day: 'numeric' });
-    const prevBal = ledger.previous_balance || 0;
-
+    const prevBal = ledger.opening_balance ?? ledger.previous_balance ?? 0;
+    const closing = ledger.closing_balance ?? (prevBal + Number(ledger.total_billed || 0) - Number(ledger.total_paid || 0));
     const rowsHtml = ledger.rows.map(r=>`
       <tr>
-        <td>${r.date||''}</td>
-        <td>${(r.type||'').toUpperCase()}</td>
-        <td>${r.ref||''}</td>
-        <td style="text-align:right;">${Number(r.debit||0).toLocaleString()}</td>
-        <td style="text-align:right;">${Number(r.credit||0).toLocaleString()}</td>
-        <td style="text-align:right; font-weight:600;">${Number(r.balance||0).toLocaleString()}</td>
+        <td>${escapeHTML(r.date || '')}</td>
+        <td>${escapeHTML((r.type || '').toUpperCase())}</td>
+        <td>${escapeHTML(r.ref || '')}</td>
+        <td>${escapeHTML(r.method || '—')}</td>
+        <td class="notes">${escapeHTML(r.notes || '—')}</td>
+        <td class="right">${money(r.debit)}</td>
+        <td class="right">${money(r.credit)}</td>
+        <td class="right"><strong>${money(r.balance)}</strong></td>
       </tr>
     `).join('');
 
     const html = `<!doctype html>
     <html><head><meta charset="utf-8"/>
-    <title>Ledger - ${custName}</title>
+    <title>Ledger - ${escapeHTML(custName)}</title>
     <style>
       :root{ --accent:#1f3a8a; --light:#f0f4ff; --text:#0f172a; }
       body{ font-family: Arial, sans-serif; color:var(--text); background:#fff; padding:24px; }
-      .paper{ width:210mm; min-height:297mm; margin:0 auto; background:#fff; padding:14mm 16mm; }
+      .paper{ box-sizing:border-box; width:210mm; min-height:297mm; margin:0 auto; background:#fff; padding:14mm 12mm; }
       .header{ border-bottom:3px solid var(--accent); padding-bottom:8mm; margin-bottom:8mm; }
       .title-ledger{ font-size:22pt; font-weight:800; color:var(--accent); letter-spacing:.5px; }
       .subtitle{ font-size:10pt; color:#666; margin-top:2px; }
@@ -142,19 +184,24 @@ export default function Ledger(){
       .red{ color:#d32f2f; }
       .green{ color:#2e7d32; }
       table{ width:100%; border-collapse:collapse; margin-top:4mm; }
-      th{ background:var(--accent); color:#fff; padding:10px 8px; font-size:11px; text-align:left; text-transform:uppercase; letter-spacing:.3px; }
-      td{ border-bottom:1px solid #e5e7eb; padding:9px 8px; font-size:12px; }
+      thead{ display:table-header-group; }
+      tr{ break-inside:avoid; page-break-inside:avoid; }
+      td.right{ white-space:nowrap; }
+      .notes{ overflow-wrap:anywhere; white-space:pre-wrap; max-width:43mm; }
+      th{ background:var(--accent); color:#fff; padding:7px 5px; font-size:10px; text-align:left; text-transform:uppercase; letter-spacing:.3px; }
+      td{ border-bottom:1px solid #e5e7eb; padding:6px 5px; font-size:11px; overflow-wrap:anywhere; }
       tr:nth-child(even){ background:#f9fafb; }
       .right{ text-align:right; }
       .footer{ margin-top:12mm; padding-top:6mm; border-top:1px solid #e5e7eb; display:flex; justify-content:space-between; font-size:10px; color:#888; }
       .stamp{ text-align:right; margin-top:16mm; }
       .stamp-line{ border-top:1px solid #333; width:140px; display:inline-block; padding-top:4px; font-size:11px; color:#555; }
       .no-print{ }
-      @page { size: A4; margin: 0; }
+      @page { size: A4; margin: 12mm; }
       @media print{
         body{ margin:0; padding:0; background:#fff; }
-        html, body { width:210mm; height:297mm; }
-        .paper{ width:210mm; height:297mm; margin:0 !important; padding:14mm !important; }
+        html, body { width:auto; height:auto; }
+        .paper{ width:auto; min-height:0; height:auto; margin:0 !important; padding:0 !important; }
+        .header,.info-grid,.kpis,.stamp,.footer{ break-inside:avoid; }
         .no-print{ display:none !important; }
       }
     </style>
@@ -167,9 +214,9 @@ export default function Ledger(){
 
         <div class="info-grid">
           <div class="left">
-            <div><strong>Client:</strong> ${custName}</div>
-            ${custPhone ? `<div><strong>Phone:</strong> ${custPhone}</div>` : ''}
-            <div><strong>Period:</strong> ${rangeText}</div>
+            <div><strong>Client:</strong> ${escapeHTML(custName)}</div>
+            ${custPhone ? `<div><strong>Phone:</strong> ${escapeHTML(custPhone)}</div>` : ''}
+            <div><strong>Period:</strong> ${escapeHTML(rangeText)}</div>
           </div>
           <div class="right">
             <div><strong>Date:</strong> ${today}</div>
@@ -180,28 +227,28 @@ export default function Ledger(){
         <div class="kpis">
           <div class="k">
             <div class="label">Total Billed</div>
-            <div class="value">PKR ${Number(ledger.total_billed||0).toLocaleString()}</div>
+            <div class="value">PKR ${money(ledger.total_billed)}</div>
           </div>
-          ${prevBal > 0 ? `
+          
           <div class="k">
-            <div class="label">Previous Balance</div>
-            <div class="value red">PKR ${Number(prevBal).toLocaleString()}</div>
-          </div>` : ''}
+            <div class="label">Opening Balance</div>
+            <div class="value">PKR ${money(prevBal)}</div>
+          </div>
           <div class="k">
             <div class="label">Total Received</div>
-            <div class="value green">PKR ${Number(ledger.total_paid||0).toLocaleString()}</div>
+            <div class="value green">PKR ${money(ledger.total_paid)}</div>
           </div>
           <div class="k highlight">
-            <div class="label">Balance Due</div>
-            <div class="value ${ledger.total_due > 0 ? 'red' : 'green'}">PKR ${Number(ledger.total_due||0).toLocaleString()}</div>
+            <div class="label">${balanceLabel(closing)}</div>
+            <div class="value ${closing > 0 ? 'red' : 'green'}">PKR ${money(Math.abs(closing))}</div>
           </div>
         </div>
 
         <table>
           <thead>
-            <tr><th>Date</th><th>Type</th><th>Reference</th><th class="right">Debit (Bill)</th><th class="right">Credit (Paid)</th><th class="right">Balance</th></tr>
+            <tr><th>Date</th><th>Type</th><th>Reference</th><th>Method</th><th>Notes</th><th class="right">Debit</th><th class="right">Credit</th><th class="right">Balance</th></tr>
           </thead>
-          <tbody>${rowsHtml}</tbody>
+          <tbody><tr><td colspan="7"><strong>Opening Balance</strong></td><td class="right"><strong>${money(prevBal)}</strong></td></tr>${rowsHtml || '<tr><td colspan="8">No transactions in this period.</td></tr>'}<tr><td colspan="5"><strong>Totals / Closing Balance</strong></td><td class="right">${money(ledger.total_billed)}</td><td class="right">${money(ledger.total_paid)}</td><td class="right"><strong>${money(closing)}</strong></td></tr></tbody>
         </table>
 
         <div class="stamp">
@@ -245,47 +292,35 @@ export default function Ledger(){
     }, 300);
   };
 
-  useEffect(()=>{ if (customerCategory==='Walk-in' || selectedCustomer) loadLedger(); }, [customerCategory, selectedCustomer, period.from, period.to]);
-
-  const kpis = useMemo(()=>{
-    if (!ledger) return { revenue: 0, paid: 0, pending: 0, overdue: 0 };
-    const revenue = ledger.total_billed || 0;
-    const paid = ledger.total_paid || 0;
-    // Include previous_balance if a specific customer is selected
-    let prevBal = 0;
-    if (selectedCustomer && customerCategory !== 'Walk-in') {
-      const cust = customers.find(c => String(c.id) === String(selectedCustomer));
-      prevBal = Number(cust?.previous_balance) || 0;
-    }
-    const pending = prevBal + revenue - paid;
-    const overdue = pending;
-    return { revenue, paid, pending, overdue };
-  }, [ledger, selectedCustomer, customers, customerCategory]);
+  const kpis = useMemo(() => {
+    if (!ledger) return { revenue: 0, paid: 0, pending: 0, opening: 0 };
+    const revenue = Number(ledger.total_billed || 0);
+    const paid = Number(ledger.total_paid || 0);
+    const opening = Number(ledger.opening_balance ?? ledger.previous_balance ?? 0);
+    return { revenue, paid, opening, pending: ledger.closing_balance ?? (opening + revenue - paid) };
+  }, [ledger]);
 
   const exportCSV = () => {
-    if (!selectedCustomer) { alert('Please select a customer first.'); return; }
-    if (!ledger || !Array.isArray(ledger.rows) || ledger.rows.length === 0){ alert('No data to export for this selection.'); return; }
-    const custName = (customers.find(c=> String(c.id)===String(selectedCustomer))||{}).name || 'Customer';
-    const headers = ['Date','Type','Reference','Debit','Credit','Balance'];
-    const lines = [headers].concat(ledger.rows.map(r=>[
-      r.date || '',
-      r.type || '',
-      r.ref || '',
-      r.debit ?? 0,
-      r.credit ?? 0,
-      r.balance ?? 0,
-    ]));
-    const esc = (v)=> '"' + String(v).replace(/"/g,'""') + '"';
-    const csv = lines.map(row=> row.map(esc).join(',')).join('\n');
+    if (!hasSelection || !ledger) { alert('Please select a customer and wait for the ledger to load.'); return; }
+    const headers = ['Date','Type','Reference','Method','Notes','Debit (PKR)','Credit (PKR)','Balance (PKR)'];
+    const lines = [headers, ['', 'Opening Balance', '', '', '', '', '', kpis.opening],
+      ...ledger.rows.map(r => [r.date || '', r.type || '', r.ref || '', r.method || '', r.notes || '', r.debit ?? 0, r.credit ?? 0, r.balance ?? 0]),
+      ['', 'Totals / Closing Balance', '', '', '', kpis.revenue, kpis.paid, kpis.pending]];
+    const esc = value => {
+      const raw = String(value ?? '');
+      const safe = typeof value === 'number' ? raw : (/^[\s]*[=+@-]/.test(raw) ? "'" + raw : raw);
+      return '"' + safe.replace(/"/g, '""') + '"';
+    };
+    const csv = '\uFEFF' + lines.map(row => row.map(esc).join(',')).join('\r\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${custName.replace(/[^a-z0-9_-]+/gi,'_')}_ledger.csv`;
+    a.download = `${activeName.replace(/[^a-z0-9_-]+/gi, '_')}_ledger.csv`;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // Generate customer summary receipt PDF
@@ -299,7 +334,7 @@ export default function Ledger(){
 
     const html = `<!doctype html>
     <html><head><meta charset="utf-8"/>
-    <title>Receipt - ${custName}</title>
+    <title>Receipt - ${escapeHTML(custName)}</title>
     <style>
       :root{ --accent:#1f3a8a; --light:#f0f4ff; --text:#0f172a; }
       body{ font-family: Arial, sans-serif; color:var(--text); background:#fff; padding:24px; }
@@ -345,9 +380,9 @@ export default function Ledger(){
 
         <div class="info-grid">
           <div class="left">
-            <div><strong>Customer:</strong> ${custName}</div>
-            ${custPhone ? `<div><strong>Phone:</strong> ${custPhone}</div>` : ''}
-            <div><strong>Category:</strong> ${custCategory}</div>
+            <div><strong>Customer:</strong> ${escapeHTML(custName)}</div>
+            ${custPhone ? `<div><strong>Phone:</strong> ${escapeHTML(custPhone)}</div>` : ''}
+            <div><strong>Category:</strong> ${escapeHTML(custCategory)}</div>
           </div>
           <div class="right">
             <div><strong>Receipt #:</strong> ${receiptNo}</div>
@@ -373,8 +408,8 @@ export default function Ledger(){
               <div class="value red">PKR ${s.previousBalance.toLocaleString()}</div>
             </div>` : ''}
             <div class="summary-item total-row">
-              <div class="label">Pending / Due Amount</div>
-              <div class="value ${s.due > 0 ? 'red' : 'green'}">PKR ${s.due.toLocaleString()}</div>
+              <div class="label">${balanceLabel(s.due)}</div>
+              <div class="value ${s.due > 0 ? 'red' : 'green'}">PKR ${money(Math.abs(s.due))}</div>
             </div>
           </div>
         </div>
@@ -386,7 +421,7 @@ export default function Ledger(){
         </div>` : `
         <div class="alert-box alert-clear">
           <strong style="color:#2e7d32;">✅ Account Clear:</strong>
-          <span> All dues have been settled. Thank you!</span>
+          <span>${s.due < 0 ? " Advance / credit balance: PKR " + money(Math.abs(s.due)) + "." : " All dues have been settled. Thank you!"}</span>
         </div>`}
 
         <div class="stamp">
@@ -444,23 +479,23 @@ export default function Ledger(){
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="card neon-red">
           <div className="text-xs opacity-70">Total Revenue</div>
-          <div className="text-2xl font-semibold">PKR {kpis.revenue.toLocaleString()}</div>
+          <div className="text-2xl font-semibold">PKR {money(kpis.revenue)}</div>
           <div className="text-[11px] opacity-70">All transactions</div>
         </div>
         <div className="card neon-red">
           <div className="text-xs opacity-70">Paid Amount</div>
-          <div className="text-2xl font-semibold">PKR {kpis.paid.toLocaleString()}</div>
+          <div className="text-2xl font-semibold">PKR {money(kpis.paid)}</div>
           <div className="text-[11px] opacity-70">Collected revenue</div>
         </div>
         <div className="card neon-red">
-          <div className="text-xs opacity-70">Pending</div>
-          <div className="text-2xl font-semibold">PKR {kpis.pending.toLocaleString()}</div>
-          <div className="text-[11px] opacity-70">Awaiting payment</div>
+          <div className="text-xs opacity-70">{balanceLabel(kpis.pending)}</div>
+          <div className="text-2xl font-semibold">PKR {money(Math.abs(kpis.pending))}</div>
+          <div className="text-[11px] opacity-70">Closing account balance</div>
         </div>
         <div className="card neon-red">
-          <div className="text-xs opacity-70">Overdue</div>
-          <div className="text-2xl font-semibold">PKR {kpis.overdue.toLocaleString()}</div>
-          <div className="text-[11px] opacity-70">Action required</div>
+          <div className="text-xs opacity-70">Opening Balance</div>
+          <div className="text-2xl font-semibold">PKR {money(kpis.opening)}</div>
+          <div className="text-[11px] opacity-70">Balance before selected period</div>
         </div>
       </div>
 
@@ -472,13 +507,13 @@ export default function Ledger(){
             <div className="flex flex-wrap items-end gap-2">
               <div className="flex gap-2">
                 {['Walk-in','Individual','Business'].map(cat=> (
-                  <button key={cat} className={`chip ${customerCategory===cat? 'tab-active':''}`} onClick={()=>{ setCustomerCategory(cat); setSelectedCustomer(''); setLedger(null); }}>
+                  <button key={cat} className={`chip ${customerCategory===cat? 'tab-active':''}`} onClick={()=>{ setCustomerCategory(cat); setSelectedCustomer(''); }}>
                     {cat}
                   </button>
                 ))}
               </div>
               {customerCategory==='Walk-in' ? (
-                <div className="chip self-end">Walk-in</div>
+                <div className="chip self-end">{selectedCustomer ? activeName : "Walk-in"}</div>
               ) : (
                 <select className="input flex-1 min-w-[240px] self-end" value={selectedCustomer} onChange={e=>setSelectedCustomer(e.target.value)} disabled={!customerCategory}>
                   {(!selectedCustomer) ? <option value="" disabled hidden>Choose a customer…</option> : null}
@@ -501,12 +536,13 @@ export default function Ledger(){
         </div>
       </div>
 
+      {summaryError && <div className="card text-sm text-red-700">Unable to refresh customer summaries: {summaryError} <button className="btn ml-2" onClick={reloadSummaries}>Retry</button></div>}
       {/* Customer Summary grid */}
       {summaries.length > 0 && (
         <div className="card">
           <div className="flex items-center justify-between mb-3">
             <div className="title">Customer Summary</div>
-            <span className="chip">{summaries.length} Customers</span>
+            <span className="chip">{summariesRefreshing ? "Refreshing…" : summaries.length + " Customers"}</span>
           </div>
           {summaries.length === 0 ? (
             <div className="text-sm opacity-70">No customers yet. Add customers to see their balances here.</div>
@@ -538,9 +574,9 @@ export default function Ledger(){
                         <span className="font-semibold ml-1" style={{color: '#2e7d32'}}>PKR {s.paid.toLocaleString()}</span>
                       </div>
                       <div className="pt-1 border-t border-[rgba(31,58,138,0.10)]">
-                        <span className="opacity-70">Pending Amount:</span>
+                        <span className="opacity-70">{balanceLabel(s.due)}:</span>
                         <span className="font-bold ml-1" style={{color: s.due > 0 ? '#d32f2f' : '#2e7d32'}}>
-                          PKR {s.due.toLocaleString()}
+                          PKR {money(Math.abs(s.due))}
                         </span>
                       </div>
                     </div>
@@ -549,15 +585,33 @@ export default function Ledger(){
                   {s.due > 0 && (
                     <button
                       className="btn btn-green w-full mt-3 text-xs py-1"
+                      disabled={summariesRefreshing}
                       onClick={(e) => { e.stopPropagation(); openPayModal({ id: s.id, name: s.name, due: s.due }); }}
                     >
                       💰 Record Payment
                     </button>
                   )}
+
+                  <button
+                    className="btn w-full mt-2 text-xs py-1"
+                    style={{
+                      background: '#1f3a8a',
+                      border: '1px solid #1f3a8a',
+                      color: '#ffffff'
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSummaryClick(s);
+                    }}
+                  >
+                    📖 View Complete Ledger
+                  </button>
+
                   {/* Generate Receipt button */}
                   <button
                     className="btn w-full mt-2 text-xs py-1"
                     style={{ background: 'rgba(31,58,138,0.08)', border: '1px solid rgba(31,58,138,0.25)', color: '#1f3a8a' }}
+                    disabled={summariesRefreshing}
                     onClick={(e) => { e.stopPropagation(); generateReceipt(s); }}
                   >
                     🧾 Generate Receipt
@@ -568,47 +622,95 @@ export default function Ledger(){
           )}
         </div>
       )}
-
-      {/* Transaction History */}
-      <div className="card">
-        <div className="flex items-center justify-between mb-3">
-          <div className="title">Transaction History {ledger?.rows ? `(${ledger.rows.length})` : ''}</div>
-          <button className="btn" onClick={exportPDF}>Export PDF</button>
-        </div>
-        {!selectedCustomer ? (
-          <div className="text-sm opacity-70">Select a customer to view detailed transaction history.</div>
-        ) : !ledger ? (
-          <div className="text-sm opacity-70">Loading…</div>
-        ) : (
-          <div className="space-y-3">
-            {ledger.rows.map((r, idx) => (
-              <div key={idx} className="list-item">
-                <div className="flex items-start justify-between">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className={`badge ${r.type==='invoice' ? 'badge-red' : 'badge-green'}`}>{r.type.toUpperCase()}</span>
-                      <span className="text-xs opacity-70">{r.date}</span>
-                    </div>
-                    <div className="text-xs opacity-70 mt-1">Ref: {r.ref}</div>
-                  </div>
-                  <div className="text-right">
-                    {r.type==='invoice' ? (
-                      <>
-                        <div className="text-xs opacity-70">Debit</div>
-                        <div className="title">PKR {Number(r.debit||r.amount||0).toLocaleString()}</div>
-                      </>
-                    ) : (
-                      <>
-                        <div className="text-xs opacity-70">Credit</div>
-                        <div className="title">PKR {Number(r.credit||r.amount||0).toLocaleString()}</div>
-                      </>
-                    )}
-                    <div className="text-xs opacity-70">Balance: PKR {Number(r.balance||0).toLocaleString()}</div>
-                  </div>
-                </div>
-              </div>
-            ))}
+      {/* Complete customer transaction history */}
+      <div className="card scroll-mt-3" id="complete-ledger">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div>
+            <div className="title">{hasSelection ? activeName + ' — Complete Ledger' : 'Transaction History'}</div>
+            <div className="text-xs opacity-70">
+              {hasSelection ? (period.from || period.to ? (period.from || 'Start') + ' to ' + (period.to || 'End') : 'All time · Full history') : 'Select a customer or click View Complete Ledger.'}
+              {ledger ? ' · ' + ledger.rows.length + ' transactions' : ''}
+            </div>
           </div>
+          <div className="flex flex-wrap gap-2">
+            <button className="btn" disabled={!ledger} onClick={exportCSV}>Export CSV</button>
+            <button className="btn" disabled={!ledger} onClick={exportPDF}>Print / Export PDF</button>
+          </div>
+        </div>
+
+        {hasSelection && (
+          <div className="flex flex-wrap items-end gap-3 mb-4">
+            <div><label className="text-xs opacity-70 block mb-1">From</label>
+              <input type="date" className="input" value={period.from} onChange={e=>setPeriod(p=>({...p,from:e.target.value}))} />
+            </div>
+            <div><label className="text-xs opacity-70 block mb-1">To</label>
+              <input type="date" className="input" value={period.to} onChange={e=>setPeriod(p=>({...p,to:e.target.value}))} />
+            </div>
+            <button className="btn" onClick={()=>setPeriod({ from: '', to: '' })}>All Time</button>
+          </div>
+        )}
+        {!hasSelection ? (
+          <div className="text-sm opacity-70">No customer selected.</div>
+        ) : rangeInvalid ? (
+          <div className="text-sm text-red-700">From date must be on or before To date.</div>
+        ) : ledgerError ? (
+          <div className="text-sm text-red-700">Could not load ledger: {ledgerError} <button className="btn ml-2" onClick={reloadSummaries}>Retry</button></div>
+        ) : !ledger ? (
+          <div className="text-sm opacity-70">Loading transaction history…</div>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+              {[
+                ['Opening Balance', kpis.opening],
+                ['Total Billed', kpis.revenue],
+                ['Total Received', kpis.paid],
+                [balanceLabel(kpis.pending), Math.abs(kpis.pending)]
+              ].map(([label, amount]) => (
+                <div key={label} className="list-item">
+                  <div className="text-xs opacity-70">{label}</div>
+                  <div className="font-semibold">PKR {money(amount)}</div>
+                </div>
+              ))}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-[#1f3a8a] text-white">
+                  <tr>
+                    {['Date','Type','Reference','Method','Notes','Debit (PKR)','Credit (PKR)','Balance (PKR)'].map((label,index)=>(
+                      <th key={label} className={'py-3 px-3 whitespace-nowrap ' + (index>=5?'text-right':'text-left')}>{label}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="border-b bg-slate-50">
+                    <td colSpan={7} className="px-3 py-3 font-semibold">Opening Balance</td>
+                    <td className="px-3 py-3 text-right font-semibold">{money(kpis.opening)}</td>
+                  </tr>
+                  {ledger.rows.map((r, idx) => (
+                    <tr key={r.type + '-' + (r.id ?? idx)} className="border-b border-[rgba(31,58,138,0.10)] hover:bg-slate-50">
+                      <td className="px-3 py-3 whitespace-nowrap">{r.date || '—'}</td>
+                      <td className="px-3 py-3"><span className={`badge ${r.type === 'invoice' ? 'badge-red' : 'badge-green'}`}>{r.type.toUpperCase()}</span></td>
+                      <td className="px-3 py-3 whitespace-nowrap">{r.ref || '—'}</td>
+                      <td className="px-3 py-3">{r.method || '—'}</td>
+                      <td className="px-3 py-3 whitespace-pre-wrap break-words min-w-[120px] max-w-[270px]">{r.notes || '—'}</td>
+                      <td className="px-3 py-3 text-right text-[#b91c1c] whitespace-nowrap">{r.type === 'invoice' ? money(r.debit) : '—'}</td>
+                      <td className="px-3 py-3 text-right text-[#2e7d32] whitespace-nowrap">{r.type === 'payment' ? money(r.credit) : '—'}</td>
+                      <td className="px-3 py-3 text-right font-semibold whitespace-nowrap">{money(r.balance)}</td>
+                    </tr>
+                  ))}
+                  {ledger.rows.length === 0 && <tr><td colSpan={8} className="px-3 py-6 text-center opacity-70">No transactions found for this period.</td></tr>}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-slate-100 font-semibold">
+                    <td colSpan={5} className="py-3 px-3">Totals / Closing Balance</td>
+                    <td className="py-3 px-3 text-right">{money(kpis.revenue)}</td>
+                    <td className="py-3 px-3 text-right">{money(kpis.paid)}</td>
+                    <td className="py-3 px-3 text-right">{money(kpis.pending)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </>
         )}
       </div>
 
