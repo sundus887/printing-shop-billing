@@ -1,6 +1,6 @@
 {
   "name": "printing-shop-billing",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "main": "electron/main.js",
   "scripts": {
     "dev": "concurrently -k -n VITE,ELECTRON -c cyan,magenta \"vite\" \"wait-on http://localhost:5173 && electron .\"",

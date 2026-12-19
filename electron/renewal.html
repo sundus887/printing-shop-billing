@@ -1,119 +1,63 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'none';" />
   <title>Renew Subscription</title>
   <style>
-    :root{
-      --bg:#0b1220;
-      --panel:#0f172a;
-      --border:#243145;
-      --text:#e5e7eb;
-      --muted:#94a3b8;
-      --primary:#2563eb;
-      --danger:#ef4444;
-    }
-    *{ box-sizing:border-box; }
-    body{
-      margin:0;
-      font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;
-      background:linear-gradient(180deg, var(--bg), #070c16);
-      color:var(--text);
-      min-height:100vh;
-      display:flex;
-      align-items:center;
-      justify-content:center;
-      padding:24px;
-    }
-    .card{
-      width:100%;
-      max-width:520px;
-      background:rgba(15,23,42,0.9);
-      border:1px solid var(--border);
-      border-radius:16px;
-      padding:22px;
-      box-shadow:0 16px 50px rgba(0,0,0,0.55);
-    }
-    h1{ margin:0 0 8px 0; font-size:20px; letter-spacing:0.2px; }
-    p{ margin:0; color:var(--muted); font-size:13px; line-height:1.5; }
-    .grid{ margin-top:16px; display:grid; grid-template-columns:1fr; gap:12px; }
-    .row{ display:flex; justify-content:space-between; gap:10px; padding:10px 12px; border-radius:12px; border:1px solid var(--border); background:rgba(2,6,23,0.35); }
-    .label{ color:var(--muted); font-size:12px; }
-    .value{ font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:320px; text-align:right; }
-    .status{
-      margin-top:14px;
-      padding:10px 12px;
-      border-radius:12px;
-      border:1px solid var(--border);
-      background:rgba(2,6,23,0.35);
-      font-size:13px;
-    }
-    .status.bad{ border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.08); }
-    .form{ margin-top:14px; display:flex; gap:10px; }
-    input{
-      flex:1;
-      padding:12px 12px;
-      border-radius:12px;
-      border:1px solid var(--border);
-      background:#0b1220;
-      color:var(--text);
-      outline:none;
-      font-size:13px;
-    }
-    input::placeholder{ color:#64748b; }
-    button{
-      padding:12px 14px;
-      border-radius:12px;
-      border:1px solid rgba(37,99,235,0.55);
-      background:var(--primary);
-      color:white;
-      font-weight:600;
-      font-size:13px;
-      cursor:pointer;
-      min-width:160px;
-    }
-    button:disabled{ opacity:0.6; cursor:not-allowed; }
-    .error{ margin-top:10px; min-height:18px; color:#fca5a5; font-size:12px; }
-    .hint{ margin-top:10px; color:var(--muted); font-size:12px; }
-    .hint code{ color:#cbd5e1; }
+    :root{color-scheme:dark;--bg:#0b1220;--panel:#0f172a;--border:#243145;--text:#e5e7eb;--muted:#94a3b8;--primary:#2563eb}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px;background:linear-gradient(180deg,var(--bg),#070c16);color:var(--text);font:14px system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}
+    .card{width:100%;max-width:520px;padding:22px;border:1px solid var(--border);border-radius:16px;background:var(--panel);box-shadow:0 16px 40px #0005}
+    h1{margin:0 0 5px;font-size:24px;letter-spacing:-.3px}
+    p{margin:0;color:var(--muted);font-size:13px;line-height:1.5}
+    .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 13px;border:1px solid var(--border);border-radius:10px;background:#0b1220}
+    .expiry{margin:16px 0 10px}
+    .label{color:var(--muted);font-size:13px}
+    .value{font-size:13px;text-align:right;overflow-wrap:anywhere}
+    .status{padding:10px 12px;border:1px solid #713c48;border-radius:10px;background:#341f2b;color:#fecaca;font-size:13px;line-height:1.4}
+    .status.good{border-color:#28654b;background:#132e26;color:#a7f3d0}
+    .machine{margin:12px 0}
+    .machine-result{display:flex;align-items:center;gap:8px;margin-top:8px;padding:10px 12px;background:#0b1220;border:1px solid var(--border);border-radius:10px}
+    .machine-result[hidden], [hidden]{display:none!important}
+    #machineId{flex:1;min-width:0;font:12px ui-monospace,Consolas,monospace;overflow-wrap:anywhere;user-select:all;line-height:1.5}
+    button{display:block;min-height:39px;border:1px solid transparent;border-radius:10px;background:var(--primary);color:white;font-family:inherit;font-weight:600;font-size:13px;cursor:pointer;padding:10px 14px}
+    button:focus-visible,textarea:focus-visible{outline:2px solid #93c5fd;outline-offset:2px}
+    button:hover:not(:disabled){filter:brightness(1.12)}
+    button:disabled{opacity:.55;cursor:not-allowed}
+    .secondary{width:100%;background:#1a2a44;border-color:#344963;color:#dbeafe}
+    .copy{background:#1a2a44;border-color:#344963;min-width:65px;min-height:32px;padding:7px 10px}
+    label[for=key]{display:block;font-weight:600;margin-bottom:7px;font-size:13px}
+    textarea{display:block;width:100%;height:102px;min-height:90px;resize:vertical;border:1px solid var(--border);border-radius:10px;padding:11px;background:#0b1220;color:var(--text);font:12px/1.5 ui-monospace,Consolas,monospace}
+    textarea::placeholder{color:#64748b}
+    #renew{width:100%;margin-top:12px;min-height:42px}
+    .error{margin-top:9px;color:#fca5a5;overflow-wrap:anywhere;line-height:1.4;font-size:12px}
+    .hint{margin-top:12px;font-size:12px}
+    @media(max-height:540px){body{align-items:flex-start;padding:10px}.card{padding:16px}}
   </style>
 </head>
 <body>
-  <div class="card">
+  <main class="card">
     <h1>Renew Subscription</h1>
-    <p>Your subscription is required to use this software on this computer.</p>
-
-    <div class="grid">
-      <div class="row">
-        <div class="label">Expiry Date</div>
-        <div class="value" id="expiry">-</div>
-      </div>
-      <div class="row">
-        <div class="label">Days Remaining</div>
-        <div class="value" id="days">-</div>
-      </div>
-      <div class="row">
-        <div class="label">Machine ID</div>
-        <div class="value" id="machineId">-</div>
+    <p>Enter a signed license JSON to continue using BillingPro.</p>
+    <div class="row expiry"><span class="label">Expiry Date</span><span class="value" id="expiry">Checking…</span></div>
+    <div class="status" id="status" role="status">Checking subscription status…</div>
+    <div class="machine">
+      <button type="button" class="secondary" id="showMachine" aria-expanded="false" aria-controls="machineResult">Show Machine ID</button>
+      <div class="machine-result" id="machineResult" hidden>
+        <span id="machineId"></span>
+        <button type="button" class="copy" id="copyMachine">Copy</button>
       </div>
     </div>
-
-    <div class="status bad" id="status">Checking subscription status...</div>
-
-    <div class="form">
-      <input id="key" placeholder="Paste Signed License JSON" autocomplete="off" />
-      <button id="renew">Renew Subscription</button>
-    </div>
-
-    <div class="form" style="margin-top:10px">
-      <button id="pick" style="flex:1" type="button">Select License File</button>
-    </div>
-
-    <div class="error" id="error"></div>
-    <div class="hint">Paste the signed license JSON provided by the vendor.</div>
-  </div>
-
+    <form id="renewForm">
+      <label for="key">Signed License JSON</label>
+      <textarea id="key" placeholder="Paste your signed license JSON here..." autocomplete="off" spellcheck="false"></textarea>
+      <button id="renew" type="submit">Renew Subscription</button>
+    </form>
+    <div class="error" id="error" role="alert" hidden></div>
+    <p class="hint">Contact your software provider for a renewal license.</p>
+  </main>
   <script src="renewal.js"></script>
 </body>
 </html>

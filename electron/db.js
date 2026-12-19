@@ -395,10 +395,15 @@ module.exports = {
       ref: i.invoice_no || ('INV-' + i.id),
       amount: number(i.total), method: '', notes: i.notes || '',
     }));
+    // These extra read-only fields let the itemized report associate a payment
+    // with its saved invoice, including multiple invoices on the same day.
+    const invoiceRefs = new Map(allInvoices.map(i => [String(i.id), i.invoice_no || ('INV-' + i.id)]));
     const payments = allPayments.map(p => ({
       id: p.id, date: dateOnly(p.date), type: 'payment',
       ref: String(p.id), amount: number(p.amount),
       method: p.method || '', notes: p.notes || '',
+      invoice_id: p.invoice_id ?? null,
+      invoice_ref: p.invoice_id == null ? '' : (invoiceRefs.get(String(p.invoice_id)) || ''),
     }));
     // Stored dates have no time-of-day; use invoice-before-payment and ID order on ties.
     const all = invoices.concat(payments).sort((a,b) =>

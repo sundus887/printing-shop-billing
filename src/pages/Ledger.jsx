@@ -8,6 +8,300 @@ const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, ch => ({
 }[ch]));
 const balanceLabel = value => Math.round(Number(value) * 100) < 0 ? 'Advance / Credit' : 'Balance Due';
 
+// Use the existing ledger transaction order and saved invoice totals.
+// Item area is length x width (per piece); line_total stays authoritative.
+const ledgerQty = value => {
+  if (value == null || value === '') return '—';
+  const n = Number(value);
+  return Number.isFinite(n)
+    ? n.toLocaleString('en-PK', { maximumFractionDigits: 4, useGrouping: false })
+    : String(value);
+};
+const ledgerAmount = value => value == null || value === '' ? '—' : money(value);
+
+async function loadLedgerInvoiceDetails(api, statement, customerId, onProgress, isClosed) {
+  const invoiceRows = statement.rows.filter(row => row.type === 'invoice');
+  const details = new Map();
+  // Fetch only when the report is opened, not for every customer summary.
+  // Batches keep long histories from starting hundreds of IPC calls at once.
+  const batchSize = 12;
+  for (let offset = 0; offset < invoiceRows.length; offset += batchSize) {
+    if (isClosed()) return null;
+    const batch = invoiceRows.slice(offset, offset + batchSize);
+    const records = await Promise.all(batch.map(async row => {
+      const id = Number(row.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new Error('Invoice ' + (row.ref || '') + ' is missing a valid record ID.');
+      }
+      const result = await api.getInvoice(id);
+      if (!result?.invoice || !Array.isArray(result.items)) {
+        throw new Error('Could not load the full details of invoice ' + (row.ref || id) + '.');
+      }
+      const invoice = result.invoice;
+      const correctCustomer = customerId === 'walkin'
+        ? invoice.customer_id == null
+        : invoice.customer_id != null && String(invoice.customer_id) === String(customerId);
+      if (!correctCustomer || Number(invoice.id) !== id ||
+          Math.abs(Number(invoice.total || 0) - Number(row.debit || 0)) > 0.005 ||
+          String(invoice.date || '').slice(0, 10) !== String(row.date || '').slice(0, 10)) {
+        throw new Error('Invoice ' + (row.ref || id) + ' changed while the ledger was loading. Please reopen the report.');
+      }
+      return [String(id), result];
+    }));
+    for (const [id, result] of records) details.set(id, result);
+    onProgress(Math.min(offset + batchSize, invoiceRows.length), invoiceRows.length);
+  }
+  return details;
+}
+
+// Preserve the actual recorded dates. On a shared date, place a payment
+// linked to a saved invoice immediately after that invoice. Other payments
+// keep their recorded ledger order and belong to the current account period.
+function makeContinuousLedgerGroups(statement) {
+  const initialBalance = Number(statement.opening_balance ?? statement.previous_balance ?? 0);
+  const byDate = new Map();
+  for (const row of statement.rows) {
+    const day = String(row.date || '');
+    if (!byDate.has(day)) byDate.set(day, []);
+    byDate.get(day).push(row);
+  }
+  const ordered = [];
+  for (const day of [...byDate.keys()].sort()) {
+    const rows = byDate.get(day);
+    const invoices = rows.filter(r => r.type === 'invoice');
+    const payments = rows.filter(r => r.type === 'payment');
+    const used = new Set();
+    for (const invoice of invoices) {
+      ordered.push(invoice);
+      for (const p of payments) {
+        if (!used.has(p) && p.invoice_id != null && String(p.invoice_id) === String(invoice.id)) {
+          ordered.push(p); used.add(p);
+        }
+      }
+    }
+    for (const p of payments) if (!used.has(p)) ordered.push(p);
+    if (rows.some(r => r.type !== 'invoice' && r.type !== 'payment')) {
+      throw new Error('Unknown ledger transaction type.');
+    }
+  }
+  let balance = initialBalance;
+  const groups = [];
+  let current = null;
+  for (const row of ordered) {
+    if (row.type === 'invoice') {
+      const previous = balance;
+      const bill = Number(row.debit || 0);
+      balance += bill;
+      current = { type: 'invoice', invoiceRow: row, previous, billed: bill, received: 0, payments: [], pending: balance };
+      groups.push(current);
+    } else {
+      if (!current) {
+        current = { type: 'payments', previous: balance, billed: 0, received: 0, payments: [], pending: balance };
+        groups.push(current);
+      }
+      const received = Number(row.credit || 0);
+      current.received += received;
+      balance -= received;
+      current.pending = balance;
+      current.payments.push({ ...row, computedBalance: balance });
+    }
+  }
+  const expected = Number(statement.closing_balance ?? (initialBalance + Number(statement.total_billed || 0) - Number(statement.total_paid || 0)));
+  if (Math.abs(balance - expected) > 0.01) throw new Error('Ledger balance did not reconcile; reopen the report.');
+  return { groups, initialBalance, pending: balance };
+}
+
+function buildItemizedLedgerHTML(statement, details, customer, period, generatedAt = new Date()) {
+  const e = escapeHTML;
+  const { groups, initialBalance, pending: closing } = makeContinuousLedgerGroups(statement);
+  const billed = Number(statement.total_billed || 0);
+  const received = Number(statement.total_paid || 0);
+  const name = customer.name || 'Customer';
+  const phone = customer.phone || '';
+  const range = period.from || period.to
+    ? (period.from || 'Start') + ' to ' + (period.to || 'End')
+    : 'Full history';
+  const invoiceCount = statement.rows.filter(r => r.type === 'invoice').length;
+  const paymentCount = statement.rows.filter(r => r.type === 'payment').length;
+  const signedBalance = value => money(value);
+  const paymentDetails = payments => payments.length ? `
+    <div class="payment-list">
+      <div class="payment-label">Payments received</div>
+      <table class="payment-table">
+        <colgroup><col style="width:17%"><col style="width:17%"><col style="width:49%"><col style="width:17%"></colgroup>
+        <thead><tr><th>Date</th><th>Method</th><th>Reference / Notes</th><th class="right">Received (PKR)</th></tr></thead>
+        <tbody>${payments.map(p => `<tr>
+          <td>${e(p.date || '—')}</td><td>${e(p.method || '—')}</td>
+          <td>${e(p.ref || '—')}${p.invoice_ref ? ' · ' + e(p.invoice_ref) : ''}${p.notes ? '<div class="item-note">' + e(p.notes) + '</div>' : ''}</td>
+          <td class="right credit">${money(p.credit)}</td>
+        </tr>`).join('')}</tbody>
+      </table>
+    </div>` : '';
+  const invoiceSummary = group => `<table class="amounts">
+    <tr><td><strong>Total Bill</strong></td><td><strong>Rs. ${money(group.billed)}</strong></td></tr>
+    <tr><td>Previous Balance</td><td>Rs. ${signedBalance(group.previous)}</td></tr>
+    <tr><td>Total Received</td><td class="credit">Rs. ${money(group.received)}</td></tr>
+    <tr class="balance-row"><td>Pending Amount</td><td>Rs. ${signedBalance(group.pending)}</td></tr>
+  </table>`;
+  const sections = groups.map(group => {
+    // Account payments made before the first shown invoice still affect the
+    // balance and appear once, on their recorded dates.
+    if (group.type === 'payments') {
+      return `<section class="payment-block"><div class="payment-heading"><strong>Account payments before first invoice</strong></div>
+        ${paymentDetails(group.payments)}
+        <div class="invoice-foot"><div></div>${invoiceSummary(group)}</div>
+      </section>`;
+    }
+    const row = group.invoiceRow;
+    if (row.type !== 'invoice') throw new Error('Unknown ledger transaction type.');
+    const record = details.get(String(row.id));
+    if (!record) throw new Error('Missing details for invoice ' + (row.ref || row.id));
+    const inv = record.invoice;
+    const items = record.items;
+    const itemRows = items.map((item, index) => {
+      const length = Number(item.length);
+      const width = Number(item.width);
+      const validSize = item.length != null && item.width != null &&
+        Number.isFinite(length) && length > 0 && Number.isFinite(width) && width > 0;
+      const size = validSize ? ledgerQty(length) + ' ft × ' + ledgerQty(width) + ' ft' : '—';
+      const area = validSize ? money(length * width) : '—';
+      return `<tr>
+        <td class="center">${index + 1}</td>
+        <td><strong>${e(item.name || 'Item')}</strong>${item.note ? '<div class="item-note">' + e(item.note) + '</div>' : ''}</td>
+        <td class="center">${e(size)}</td>
+        <td class="center">${e(ledgerQty(item.qty))}</td>
+        <td class="right">${e(area)}</td>
+        <td class="right">${e(ledgerAmount(item.unit_rate))}</td>
+        <td class="right">${e(ledgerAmount(item.line_total))}</td>
+      </tr>`;
+    }).join('');
+    const total = group.billed;
+    const tax = Number(inv.tax || 0);
+    const discount = Number(inv.discount || 0);
+    const hasAdjustments = tax !== 0 || discount !== 0 ||
+      (inv.subtotal != null && Math.abs(Number(inv.subtotal) - total) > 0.005);
+    const adjustments = hasAdjustments ? `<div class="adjustments">
+      ${inv.subtotal != null ? 'Subtotal: Rs. ' + money(inv.subtotal) : ''}
+      ${discount !== 0 ? '<span>Discount: Rs. ' + money(discount) + '</span>' : ''}
+      ${tax !== 0 ? '<span>Tax: Rs. ' + money(tax) + '</span>' : ''}
+    </div>` : '';
+    return `<section class="invoice-block">
+      <table class="items">
+        <colgroup><col style="width:6%"><col style="width:30%"><col style="width:16%"><col style="width:8%"><col style="width:11%"><col style="width:12%"><col style="width:17%"></colgroup>
+        <thead>
+          <tr class="invoice-title"><th colspan="7">
+            <div class="invoice-heading"><div>Invoice # <strong class="invoice-ref">${e(row.ref || inv.invoice_no || ('INV-' + row.id))}</strong></div><div>Date <strong>${e(row.date || inv.date || '—')}</strong></div></div>
+          </th></tr>
+          <tr class="column-head"><th>S.No.</th><th>Particulars</th><th>Size</th><th>Qty</th><th class="right">SqFt</th><th class="right">Rate</th><th class="right">Amount</th></tr>
+        </thead>
+        <tbody>${itemRows || '<tr><td colspan="7" class="empty">No item rows are saved for this invoice.</td></tr>'}</tbody>
+      </table>
+      <div class="invoice-note"><strong>Total items: ${items.length}</strong>${inv.notes ? '<div class="notes"><strong>Notes:</strong> ' + e(inv.notes) + '</div>' : ''}</div>
+      ${adjustments}
+      ${paymentDetails(group.payments)}
+      <div class="invoice-foot"><div></div>${invoiceSummary(group)}</div>
+    </section>`;
+  }).join('');
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Complete Ledger - ${e(name)}</title>
+<style>
+  :root{--navy:#1f3a8a;--light:#e5f0fa;--ink:#17223a;--line:#cbd5e1;--green:#2e7d32}
+  *{box-sizing:border-box}
+  body{margin:0;background:#eef2f8;color:var(--ink);font:13px/1.38 Arial,sans-serif}
+  .paper{max-width:210mm;margin:22px auto;background:#fff;padding:13mm 12mm;border-top:4px solid var(--navy);box-shadow:0 2px 14px #1f3a8a18}
+  .report-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;border-bottom:2px solid var(--navy);padding-bottom:12px;margin-bottom:14px}
+  h1{font-size:24px;line-height:1.14;letter-spacing:.2px;color:var(--navy);margin:0 0 8px}
+  .client-name{font-size:16px;font-weight:700;margin-bottom:3px;overflow-wrap:anywhere}
+  .meta{font-size:12px;color:#475569}
+  .right{text-align:right}.center{text-align:center}
+  .invoice-block{margin:0 0 18px;padding:0 0 16px;border-bottom:2px solid #dbe5f2}
+  table{width:100%;border-collapse:collapse}
+  table.items{table-layout:fixed}
+  .items th,.items td{padding:7px 7px;border:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+  .items th{font-size:11px;color:var(--navy);background:var(--light);font-weight:700;text-align:center}
+  .items th:nth-child(2){text-align:left}
+  .items th.right{text-align:right}
+  .items td{font-size:12px}
+  .items td.right,.items th.right{white-space:nowrap}
+  .items tr.invoice-title th{padding:10px 0;background:#fff;border:0;font-size:13px;color:#1f2937}
+  .invoice-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left}
+  .invoice-ref{display:inline-block;color:var(--navy);background:#e5f0fa;border:1px solid #b7cbe4;padding:3px 7px;border-radius:5px}
+  .invoice-foot{display:flex;justify-content:space-between;gap:16px;margin-top:9px;align-items:flex-start}
+  .invoice-note{font-size:12px;overflow-wrap:anywhere;margin-top:7px}
+  .item-note,.notes{font-size:11px;color:#526179;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:3px}
+  .amounts{width:49%;font-size:12px}
+  .amounts td{border:1px solid var(--line);padding:6px 8px}
+  .amounts td:last-child{text-align:right;white-space:nowrap}
+  .balance-row{background:#e8effa;font-weight:700;color:var(--navy)}
+  .payment-block{margin:0 0 18px;border:1px solid #b6d4ba;border-left:4px solid var(--green);border-radius:4px;padding:10px 12px;background:#f5faf5}
+  .payment-heading{display:flex;justify-content:space-between;gap:8px;color:#21672a;margin-bottom:7px}
+  .payment-list{margin-top:9px}
+  .payment-label{font-size:12px;font-weight:700;color:var(--green);margin:0 0 4px;break-after:avoid}
+  .payment-table{table-layout:fixed;font-size:11px}
+  .payment-table th,.payment-table td{padding:5px 6px;border:1px solid #cbdccc;text-align:left;overflow-wrap:anywhere;vertical-align:top}
+  .payment-table th{background:#edf6ee;color:#28682d;white-space:normal}
+  .payment-table td.right,.payment-table th.right{text-align:right;white-space:nowrap}
+  .adjustments{color:#526179;font-size:11px;margin-top:5px;display:flex;gap:12px;flex-wrap:wrap}
+  .credit{color:var(--green)}
+  .sep{margin:0 6px;color:#74869e}
+  .empty{padding:12px;text-align:center;color:#526179}
+  .final-summary{border:1px solid var(--navy);border-radius:4px;padding:12px;margin-top:18px}
+  .final-summary h2{font-size:16px;margin:0 0 9px;color:var(--navy)}
+  .final-summary td{padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px}
+  .final-summary td:last-child{text-align:right;white-space:nowrap}
+  .final-summary tr:last-child td{background:#e8effa;border:0;font-weight:700;color:var(--navy)}
+  .footer{font-size:10px;color:#526179;margin-top:12px;text-align:center}
+  .toolbar{position:sticky;top:0;display:flex;gap:8px;justify-content:center;align-items:center;z-index:1;background:#eef2f8;padding:10px;border-bottom:1px solid #d1dae8}
+  button{font:inherit;padding:9px 16px;color:var(--navy);background:white;border:1px solid #c3cee2;border-radius:6px;font-weight:600;cursor:pointer}
+  button.primary{color:#fff;background:var(--navy);border-color:var(--navy)}
+  button:disabled{opacity:.55;cursor:wait}
+  @page{size:A4;margin:12mm}
+  @media print{
+    html,body{width:auto;height:auto;background:white}
+    body{font-size:11px;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+    .paper{max-width:none;width:auto;box-shadow:none;border:0;margin:0;padding:0}
+    .toolbar{display:none!important}
+    .report-header,.invoice-foot,.final-summary,.footer{break-inside:avoid;page-break-inside:avoid}
+    .items thead,.payment-table thead{display:table-header-group}
+    .items tr,.payment-table tr{break-inside:avoid;page-break-inside:avoid}
+    .items tr.invoice-title{break-after:avoid}
+    .invoice-block{break-inside:auto;page-break-inside:auto}
+    .items th,.items td{padding:5px 5px}
+    .items td{font-size:10.5px}
+    .items th{font-size:10px}
+    .items tr.invoice-title th{font-size:12px}
+    .amounts,.invoice-note,.payment-table{font-size:11px}
+    .amounts td{padding:4px 6px}
+    .invoice-block{margin-bottom:13px;padding-bottom:11px}
+    .payment-block{margin-bottom:13px}
+  }
+  @media screen and (max-width:700px){
+    .paper{margin:0;padding:10px}
+    .items td,.items th{padding:5px 3px;font-size:10px}
+    .items td.right{white-space:normal}
+    .amounts{width:55%}
+  }
+</style></head><body>
+<div class="toolbar"><button class="primary" id="downloadBtn">Download PDF</button><button id="printBtn">Print</button><button id="closeBtn">Close</button></div>
+<main class="paper">
+  <header class="report-header">
+    <div><h1>CLIENT LEDGER</h1><div class="client-name">${e(name)}</div>${phone ? '<div>Mobile: ' + e(phone) + '</div>' : ''}</div>
+    <div class="right meta"><strong>Period: ${e(range)}</strong><div>Generated: ${e(generatedAt.toLocaleDateString('en-GB'))}</div><div>${invoiceCount} invoices · ${paymentCount} payments</div><div>Currency: PKR</div></div>
+  </header>
+  ${sections || '<div class="empty">No transactions recorded for this period.</div>'}
+  <section class="final-summary"><h2>Complete Ledger Summary</h2>
+    <table>
+      <tr><td>Previous Balance</td><td>Rs. ${signedBalance(initialBalance)}</td></tr>
+      <tr><td>Total Bill</td><td>Rs. ${money(billed)}</td></tr>
+      <tr><td>Total Received</td><td class="credit">Rs. ${money(received)}</td></tr>
+      <tr><td>Total Pending Amount</td><td>Rs. ${signedBalance(closing)}</td></tr>
+    </table>
+  </section>
+  <footer class="footer">Computer-generated account statement. Payments are listed on their recorded dates.</footer>
+</main></body></html>`;
+}
+
 export default function Ledger(){
   const [customers, setCustomers] = useState([]);
   const [customerCategory, setCustomerCategory] = useState(''); // Walk-in | Individual | Business
@@ -132,164 +426,77 @@ export default function Ledger(){
     }
   };
 
-  // Click customer summary -> select that customer for detailed view
+  // Open one continuous report with the full original item rows for every invoice.
+  // A new window is opened immediately from the user's click to avoid popup blockers.
+  const openCompleteLedger = async (customerId, customer, selectedPeriod = { from: '', to: '' }) => {
+    const reportWindow = window.open('', '_blank');
+    if (!reportWindow) { alert('Could not open the ledger preview. Please allow pop-ups.'); return; }
+    const showStatus = (heading, message) => {
+      if (reportWindow.closed) return;
+      reportWindow.document.open();
+      reportWindow.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHTML(heading)}</title></head><body style="font-family:Arial,sans-serif;padding:32px;color:#1f3a8a"><h2>${escapeHTML(heading)}</h2><p id="reportStatus">${escapeHTML(message)}</p></body></html>`);
+      reportWindow.document.close();
+    };
+    try {
+      showStatus('Loading complete ledger', 'Fetching the customer’s transaction history…');
+      const report = await window.api.getLedger(customerId, selectedPeriod.from || null, selectedPeriod.to || null);
+      if (reportWindow.closed) return;
+      if (!report || !Array.isArray(report.rows)) throw new Error('Could not load the ledger.');
+      const details = await loadLedgerInvoiceDetails(window.api, report, customerId, (done, count) => {
+        if (reportWindow.closed) return;
+        const status = reportWindow.document.getElementById('reportStatus');
+        if (status) status.textContent = 'Loading invoice details: ' + done + ' of ' + count;
+      }, () => reportWindow.closed);
+      if (!details || reportWindow.closed) return;
+      const html = buildItemizedLedgerHTML(report, details, customer, selectedPeriod);
+      reportWindow.document.open();
+      reportWindow.document.write(html);
+      reportWindow.document.close();
+
+      const dlBtn = reportWindow.document.getElementById('downloadBtn');
+      const printBtn = reportWindow.document.getElementById('printBtn');
+      const closeBtn = reportWindow.document.getElementById('closeBtn');
+      if (printBtn) printBtn.addEventListener('click', () => reportWindow.print());
+      if (closeBtn) closeBtn.addEventListener('click', () => reportWindow.close());
+      if (dlBtn) dlBtn.addEventListener('click', async () => {
+        dlBtn.disabled = true;
+        dlBtn.textContent = 'Generating PDF…';
+        try {
+          const safeName = String(customer.name || 'customer').replace(/[^a-z0-9_-]+/gi, '_') || 'customer';
+          const result = await window.api.savePDF(html, 'complete_ledger_' + safeName + '.pdf');
+          if (result?.error) throw new Error(result.error);
+          // Cancellation is normal and does not change any customer data.
+        } catch (err) {
+          if (!reportWindow.closed) reportWindow.alert('Could not save PDF: ' + (err.message || err));
+        } finally {
+          if (!reportWindow.closed) {
+            dlBtn.disabled = false;
+            dlBtn.textContent = 'Download PDF';
+          }
+        }
+      });
+      reportWindow.focus();
+    } catch (err) {
+      if (!reportWindow.closed) {
+        showStatus('Unable to open complete ledger', (err.message || String(err)) + ' Close this window and reopen the ledger to retry.');
+      }
+    }
+  };
+
+  // Clicking a customer card or View Complete Ledger opens its full-history document.
   const handleSummaryClick = (s) => {
-    // Find category of this customer
-    const cust = customers.find(c => c.id === s.id);
+    const cust = customers.find(c => String(c.id) === String(s.id));
     if (!cust) return;
     setCustomerCategory(cust.category || 'Individual');
     setSelectedCustomer(String(s.id));
     setPeriod({ from: '', to: '' });
-    document.getElementById('complete-ledger')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    openCompleteLedger(Number(s.id), { name: cust.name || s.name || 'Customer', phone: cust.phone || '' });
   };
 
+  // The manual customer/date filters remain available for a filtered itemized report.
   const exportPDF = () => {
-    if (!hasSelection || !ledger) { alert('Please select a customer and wait for the ledger to load.'); return; }
-    const custName = activeName;
-    const custPhone = activeCustomer?.phone || '';
-    const rangeText = (period.from || period.to) ? `${period.from || 'Start'} to ${period.to || 'End'}` : 'Full history';
-    const today = new Date().toLocaleDateString('en-PK', { year: 'numeric', month: 'long', day: 'numeric' });
-    const prevBal = ledger.opening_balance ?? ledger.previous_balance ?? 0;
-    const closing = ledger.closing_balance ?? (prevBal + Number(ledger.total_billed || 0) - Number(ledger.total_paid || 0));
-    const rowsHtml = ledger.rows.map(r=>`
-      <tr>
-        <td>${escapeHTML(r.date || '')}</td>
-        <td>${escapeHTML((r.type || '').toUpperCase())}</td>
-        <td>${escapeHTML(r.ref || '')}</td>
-        <td>${escapeHTML(r.method || '—')}</td>
-        <td class="notes">${escapeHTML(r.notes || '—')}</td>
-        <td class="right">${money(r.debit)}</td>
-        <td class="right">${money(r.credit)}</td>
-        <td class="right"><strong>${money(r.balance)}</strong></td>
-      </tr>
-    `).join('');
-
-    const html = `<!doctype html>
-    <html><head><meta charset="utf-8"/>
-    <title>Ledger - ${escapeHTML(custName)}</title>
-    <style>
-      :root{ --accent:#1f3a8a; --light:#f0f4ff; --text:#0f172a; }
-      body{ font-family: Arial, sans-serif; color:var(--text); background:#fff; padding:24px; }
-      .paper{ box-sizing:border-box; width:210mm; min-height:297mm; margin:0 auto; background:#fff; padding:14mm 12mm; }
-      .header{ border-bottom:3px solid var(--accent); padding-bottom:8mm; margin-bottom:8mm; }
-      .title-ledger{ font-size:22pt; font-weight:800; color:var(--accent); letter-spacing:.5px; }
-      .subtitle{ font-size:10pt; color:#666; margin-top:2px; }
-      .info-grid{ display:flex; justify-content:space-between; margin-bottom:8mm; gap:10mm; }
-      .info-grid .left > div, .info-grid .right > div{ margin:2mm 0; font-size:12px; }
-      .kpis{ display:flex; gap:10px; margin-bottom:8mm; flex-wrap:wrap; }
-      .k{ border:1px solid #ddd; padding:10px 14px; border-radius:8px; flex:1; min-width:120px; }
-      .k .label{ font-size:10px; color:#666; text-transform:uppercase; letter-spacing:.5px; }
-      .k .value{ font-size:16px; font-weight:700; margin-top:2px; }
-      .k.highlight{ border:2px solid var(--accent); background:var(--light); }
-      .red{ color:#d32f2f; }
-      .green{ color:#2e7d32; }
-      table{ width:100%; border-collapse:collapse; margin-top:4mm; }
-      thead{ display:table-header-group; }
-      tr{ break-inside:avoid; page-break-inside:avoid; }
-      td.right{ white-space:nowrap; }
-      .notes{ overflow-wrap:anywhere; white-space:pre-wrap; max-width:43mm; }
-      th{ background:var(--accent); color:#fff; padding:7px 5px; font-size:10px; text-align:left; text-transform:uppercase; letter-spacing:.3px; }
-      td{ border-bottom:1px solid #e5e7eb; padding:6px 5px; font-size:11px; overflow-wrap:anywhere; }
-      tr:nth-child(even){ background:#f9fafb; }
-      .right{ text-align:right; }
-      .footer{ margin-top:12mm; padding-top:6mm; border-top:1px solid #e5e7eb; display:flex; justify-content:space-between; font-size:10px; color:#888; }
-      .stamp{ text-align:right; margin-top:16mm; }
-      .stamp-line{ border-top:1px solid #333; width:140px; display:inline-block; padding-top:4px; font-size:11px; color:#555; }
-      .no-print{ }
-      @page { size: A4; margin: 12mm; }
-      @media print{
-        body{ margin:0; padding:0; background:#fff; }
-        html, body { width:auto; height:auto; }
-        .paper{ width:auto; min-height:0; height:auto; margin:0 !important; padding:0 !important; }
-        .header,.info-grid,.kpis,.stamp,.footer{ break-inside:avoid; }
-        .no-print{ display:none !important; }
-      }
-    </style>
-    </head><body>
-      <div class="paper">
-        <div class="header">
-          <div class="title-ledger">CLIENT LEDGER</div>
-          <div class="subtitle">Account Transaction Statement</div>
-        </div>
-
-        <div class="info-grid">
-          <div class="left">
-            <div><strong>Client:</strong> ${escapeHTML(custName)}</div>
-            ${custPhone ? `<div><strong>Phone:</strong> ${escapeHTML(custPhone)}</div>` : ''}
-            <div><strong>Period:</strong> ${escapeHTML(rangeText)}</div>
-          </div>
-          <div class="right">
-            <div><strong>Date:</strong> ${today}</div>
-            <div><strong>Transactions:</strong> ${ledger.rows.length}</div>
-          </div>
-        </div>
-
-        <div class="kpis">
-          <div class="k">
-            <div class="label">Total Billed</div>
-            <div class="value">PKR ${money(ledger.total_billed)}</div>
-          </div>
-          
-          <div class="k">
-            <div class="label">Opening Balance</div>
-            <div class="value">PKR ${money(prevBal)}</div>
-          </div>
-          <div class="k">
-            <div class="label">Total Received</div>
-            <div class="value green">PKR ${money(ledger.total_paid)}</div>
-          </div>
-          <div class="k highlight">
-            <div class="label">${balanceLabel(closing)}</div>
-            <div class="value ${closing > 0 ? 'red' : 'green'}">PKR ${money(Math.abs(closing))}</div>
-          </div>
-        </div>
-
-        <table>
-          <thead>
-            <tr><th>Date</th><th>Type</th><th>Reference</th><th>Method</th><th>Notes</th><th class="right">Debit</th><th class="right">Credit</th><th class="right">Balance</th></tr>
-          </thead>
-          <tbody><tr><td colspan="7"><strong>Opening Balance</strong></td><td class="right"><strong>${money(prevBal)}</strong></td></tr>${rowsHtml || '<tr><td colspan="8">No transactions in this period.</td></tr>'}<tr><td colspan="5"><strong>Totals / Closing Balance</strong></td><td class="right">${money(ledger.total_billed)}</td><td class="right">${money(ledger.total_paid)}</td><td class="right"><strong>${money(closing)}</strong></td></tr></tbody>
-        </table>
-
-        <div class="stamp">
-          <div class="stamp-line">Authorized Signature</div>
-        </div>
-
-        <div class="footer">
-          <div>This is a computer-generated ledger statement.</div>
-          <div>Generated on ${today}</div>
-        </div>
-
-        <div class="no-print" style="text-align:center; margin-top:10mm; display:flex; gap:10px; justify-content:center;">
-          <button id="downloadBtn" type="button" style="padding:10px 24px; font-size:14px; border-radius:8px; border:1px solid rgba(31,58,138,0.25); background:#1f3a8a; color:#fff; cursor:pointer;">📥 Download PDF</button>
-          <button id="printBtn" type="button" style="padding:10px 24px; font-size:14px; border-radius:8px; border:1px solid rgba(31,58,138,0.25); background:#fff; color:#1f3a8a; cursor:pointer;">🖨️ Print</button>
-        </div>
-      </div>
-    </body></html>`;
-
-    const win = window.open('', '_blank');
-    if (!win) { alert('Pop-up blocked. Please allow pop-ups to export.'); return; }
-    win.document.open();
-    win.document.write(html);
-    win.document.close();
-    setTimeout(()=>{
-      try{
-        win.focus();
-        const dlBtn = win.document.getElementById('downloadBtn');
-        if (dlBtn) dlBtn.addEventListener('click', async (e)=>{
-          e.preventDefault();
-          try{
-            const res = await window.api.savePDF(`${html}`, `ledger_${custName.replace(/[^a-z0-9_-]+/gi,'_')}.pdf`);
-            if (res?.error) alert('Failed to save PDF: '+res.error);
-          }catch(err){ alert('Failed to save PDF'); }
-        });
-        const prBtn = win.document.getElementById('printBtn');
-        if (prBtn) prBtn.addEventListener('click', (e) => {
-          e.preventDefault();
-          win.print();
-        });
-      }catch{}
-    }, 300);
+    if (!hasSelection || rangeInvalid) { alert('Please select a customer and a valid date range.'); return; }
+    openCompleteLedger(activeId, { name: activeName, phone: activeCustomer?.phone || '' }, { ...period });
   };
 
   const kpis = useMemo(() => {
@@ -488,12 +695,12 @@ export default function Ledger(){
           <div className="text-[11px] opacity-70">Collected revenue</div>
         </div>
         <div className="card neon-red">
-          <div className="text-xs opacity-70">{balanceLabel(kpis.pending)}</div>
-          <div className="text-2xl font-semibold">PKR {money(Math.abs(kpis.pending))}</div>
+          <div className="text-xs opacity-70">Pending Amount</div>
+          <div className="text-2xl font-semibold">PKR {money(kpis.pending)}</div>
           <div className="text-[11px] opacity-70">Closing account balance</div>
         </div>
         <div className="card neon-red">
-          <div className="text-xs opacity-70">Opening Balance</div>
+          <div className="text-xs opacity-70">Previous Balance</div>
           <div className="text-2xl font-semibold">PKR {money(kpis.opening)}</div>
           <div className="text-[11px] opacity-70">Balance before selected period</div>
         </div>
@@ -574,9 +781,9 @@ export default function Ledger(){
                         <span className="font-semibold ml-1" style={{color: '#2e7d32'}}>PKR {s.paid.toLocaleString()}</span>
                       </div>
                       <div className="pt-1 border-t border-[rgba(31,58,138,0.10)]">
-                        <span className="opacity-70">{balanceLabel(s.due)}:</span>
+                        <span className="opacity-70">Pending Amount:</span>
                         <span className="font-bold ml-1" style={{color: s.due > 0 ? '#d32f2f' : '#2e7d32'}}>
-                          PKR {money(Math.abs(s.due))}
+                          PKR {money(s.due)}
                         </span>
                       </div>
                     </div>
@@ -634,7 +841,7 @@ export default function Ledger(){
           </div>
           <div className="flex flex-wrap gap-2">
             <button className="btn" disabled={!ledger} onClick={exportCSV}>Export CSV</button>
-            <button className="btn" disabled={!ledger} onClick={exportPDF}>Print / Export PDF</button>
+            <button className="btn" disabled={!ledger} onClick={exportPDF}>Open Itemized Ledger / PDF</button>
           </div>
         </div>
 
@@ -661,10 +868,10 @@ export default function Ledger(){
           <>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
               {[
-                ['Opening Balance', kpis.opening],
+                ['Previous Balance', kpis.opening],
                 ['Total Billed', kpis.revenue],
                 ['Total Received', kpis.paid],
-                [balanceLabel(kpis.pending), Math.abs(kpis.pending)]
+                ['Pending Amount', kpis.pending]
               ].map(([label, amount]) => (
                 <div key={label} className="list-item">
                   <div className="text-xs opacity-70">{label}</div>
@@ -683,7 +890,7 @@ export default function Ledger(){
                 </thead>
                 <tbody>
                   <tr className="border-b bg-slate-50">
-                    <td colSpan={7} className="px-3 py-3 font-semibold">Opening Balance</td>
+                    <td colSpan={7} className="px-3 py-3 font-semibold">Previous Balance</td>
                     <td className="px-3 py-3 text-right font-semibold">{money(kpis.opening)}</td>
                   </tr>
                   {ledger.rows.map((r, idx) => (
@@ -702,7 +909,7 @@ export default function Ledger(){
                 </tbody>
                 <tfoot>
                   <tr className="bg-slate-100 font-semibold">
-                    <td colSpan={5} className="py-3 px-3">Totals / Closing Balance</td>
+                    <td colSpan={5} className="py-3 px-3">Total Pending Amount</td>
                     <td className="py-3 px-3 text-right">{money(kpis.revenue)}</td>
                     <td className="py-3 px-3 text-right">{money(kpis.paid)}</td>
                     <td className="py-3 px-3 text-right">{money(kpis.pending)}</td>

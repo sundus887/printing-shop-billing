@@ -223,8 +223,11 @@ const renewLocalLicense = ({ expiry, plan, key, license: signedLicense }) => {
     if (!Number.isFinite(validTillMs)) return { ok: false, error: "INVALID_VALID_TILL" };
     if (!signature) return { ok: false, error: "UNSIGNED_LICENSE" };
     if (!verifyRsaSignature(payload, signature)) {
-      try { fs.rmSync(LICENSE_PATH, { force: true }); } catch {}
-      return { ok: false, reason: "INVALID_SIGNATURE" };
+      // Reject the attempted renewal without deleting the existing license.
+      return { ok: false, reason: "INVALID_SIGNATURE", error: "INVALID_SIGNATURE" };
+    }
+    if (validTillMs <= Date.now()) {
+      return { ok: false, error: "EXPIRY_NOT_IN_FUTURE" };
     }
     const updated = { type: "subscription", shopName: payload.shopName || String(license.shopName || ""), machineId, validTill: new Date(validTillMs).toISOString(), planMonths: payload.planMonths, activatedAt: String(license.activatedAt || new Date().toISOString()), signature };
     writeLocalLicense(updated);

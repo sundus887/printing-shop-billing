@@ -249,69 +249,141 @@ async function getLocalLicenseStatus(){
   } catch { return { ok: false, reason: 'UNREACHABLE' }; }
 }
 
-async function renewSubscriptionWithKey(key){
+async function renewSubscriptionWithKey(key) {
   try {
     const res = await fetch('http://localhost:3000/api/license/renew', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ license: String(key || '') }),
+      signal: AbortSignal.timeout(15000),
     });
     const json = await res.json().catch(() => ({}));
-    if (!res.ok) return { ok: false, error: json && (json.error || json.details) };
-    return { ok: json && json.success === true, license: json && json.license };
-  } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+    if (!res.ok || json.success !== true) {
+      return { ok: false, error: json.reason || json.error || 'RENEW_FAILED' };
+    }
+    return { ok: true, license: json.license };
+  } catch {
+    return { ok: false, error: 'UNREACHABLE' };
+  }
 }
 
-async function openRenewalWindow(){
+async function openRenewalWindow() {
   return await new Promise((resolve) => {
     let renewalWin;
-    const cleanup = () => {
-      try { ipcMain.removeHandler('renewal:getStatus'); } catch {}
-      try { ipcMain.removeHandler('renewal:renew'); } catch {}
-      try { ipcMain.removeHandler('renewal:pickFile'); } catch {}
-      try { if (renewalWin && !renewalWin.isDestroyed()) renewalWin.close(); } catch {}
-    };
-    ipcMain.handle('renewal:getStatus', async () => { return await getLocalLicenseStatus(); });
-    ipcMain.handle('renewal:renew', async (e, key) => {
-      await ensureNotLocked();
-      const r = await renewSubscriptionWithKey(key);
-      if (r.ok){ cleanup(); resolve(true); return { ok: true }; }
-      return { ok: false, error: r.error || 'RENEW_FAILED' };
-    });
-    ipcMain.handle('renewal:pickFile', async () => {
-      await ensureNotLocked();
+    let settled = false;
+    let machineId = '';
+    let renewing = false;
+    const channels = [
+      'renewal:getStatus', 'renewal:renew', 'renewal:getMachineId',
+      'renewal:copyMachineId', 'renewal:pickFile'
+    ];
+
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      for (const channel of channels) {
+        try { ipcMain.removeHandler(channel); } catch {}
+      }
+      resolve(ok);
       try {
-        const res = await dialog.showOpenDialog(renewalWin, {
-          title: 'Select License File', properties: ['openFile'],
-          filters: [{ name: 'License', extensions: ['enc','json'] }, { name: 'All Files', extensions: ['*'] }],
-        });
-        if (res.canceled || !res.filePaths || !res.filePaths[0]) return { ok: false, error: 'CANCELED' };
-        const raw = fs.readFileSync(res.filePaths[0], 'utf-8');
-        const r2 = await fetch('http://localhost:3000/api/license/importEnc', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ licenseEnc: raw }),
-        });
-        const json = await r2.json().catch(() => ({}));
-        if (!r2.ok) return { ok: false, error: json && (json.error || json.details || 'IMPORT_FAILED') };
-        cleanup(); resolve(true); return { ok: true };
-      } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+        if (renewalWin && !renewalWin.isDestroyed()) renewalWin.close();
+      } catch {}
+    };
+
+    const allowed = (event) =>
+      !settled && renewalWin && !renewalWin.isDestroyed() &&
+      event.sender === renewalWin.webContents;
+
+    // Use the existing machine-ID algorithm, not the expired license payload.
+    const readMachineId = () => {
+      if (!machineId) machineId = String(getMachineIdCached() || '').trim();
+      if (!machineId) throw new Error('MACHINE_ID_UNAVAILABLE');
+      return machineId;
+    };
+
+    ipcMain.handle('renewal:getStatus', async (event) => {
+      if (!allowed(event)) return { ok: false, reason: 'UNAUTHORIZED' };
+      const info = await getLocalLicenseStatus();
+      // Only the fields needed by the renewal screen are returned.
+      const license = info && info.license;
+      return {
+        ok: !!(info && info.ok),
+        reason: info && (info.reason || info.error),
+        license: license ? { validTill: license.validTill, expiry: license.expiry } : null,
+      };
     });
-    renewalWin = new BrowserWindow({
-      width: 620, height: 560, resizable: false, minimizable: false, maximizable: false, show: true, modal: true,
-      webPreferences: {
-        contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !IS_PROD,
-        preload: app.isPackaged
-          ? path.join(process.resourcesPath, 'electron', 'renewalPreload.js')
-          : path.join(__dirname, 'renewalPreload.js'),
-      },
+
+    ipcMain.handle('renewal:getMachineId', async (event) => {
+      if (!allowed(event)) return { ok: false, error: 'UNAUTHORIZED' };
+      try { return { ok: true, machineId: readMachineId() }; }
+      catch { return { ok: false, error: 'MACHINE_ID_UNAVAILABLE' }; }
     });
-    if (IS_PROD) { renewalWin.webContents.on('devtools-opened', () => { renewalWin.webContents.closeDevTools(); }); }
-    renewalWin.on('closed', () => { cleanup(); resolve(false); });
+
+    ipcMain.handle('renewal:copyMachineId', async (event) => {
+      if (!allowed(event)) return { ok: false, error: 'UNAUTHORIZED' };
+      try {
+        require('electron').clipboard.writeText(readMachineId());
+        return { ok: true };
+      } catch { return { ok: false, error: 'MACHINE_ID_UNAVAILABLE' }; }
+    });
+
+    ipcMain.handle('renewal:renew', async (event, key) => {
+      if (!allowed(event)) return { ok: false, error: 'UNAUTHORIZED' };
+      if (renewing) return { ok: false, error: 'RENEW_IN_PROGRESS' };
+      const raw = String(key || '').trim();
+      if (!raw || raw.length > 65536) return { ok: false, error: 'INVALID_LICENSE_JSON' };
+      renewing = true;
+      try {
+        // The expired-license lock stays in place; only this signed renewal
+        // request is permitted. The backend performs RSA/machine verification.
+        const result = await renewSubscriptionWithKey(raw);
+        if (!result.ok) return { ok: false, error: result.error || 'RENEW_FAILED' };
+        const status = await isLocalLicenseValid();
+        if (!status.ok) return { ok: false, error: status.reason || 'LICENSE_STATUS_UNAVAILABLE' };
+
+        // Resolve before closing, so the closed event cannot signal failure.
+        setImmediate(() => finish(true));
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'RENEW_FAILED' };
+      } finally {
+        renewing = false;
+      }
+    });
+
     try {
+      renewalWin = new BrowserWindow({
+        width: 620,
+        height: 610,
+        resizable: true,
+        minimizable: false,
+        maximizable: false,
+        show: true,
+        modal: true,
+        autoHideMenuBar: true,
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          devTools: !IS_PROD,
+          preload: app.isPackaged
+            ? path.join(process.resourcesPath, 'electron', 'renewalPreload.js')
+            : path.join(__dirname, 'renewalPreload.js'),
+        },
+      });
+      renewalWin.setMenu(null);
+      if (IS_PROD) {
+        renewalWin.webContents.on('devtools-opened', () => {
+          renewalWin.webContents.closeDevTools();
+        });
+      }
+      renewalWin.on('closed', () => finish(false));
       renewalWin.loadFile(app.isPackaged
         ? path.join(process.resourcesPath, 'electron', 'renewal.html')
-        : path.join(__dirname, 'renewal.html'));
-    } catch { cleanup(); resolve(false); }
+        : path.join(__dirname, 'renewal.html')).catch(() => finish(false));
+    } catch {
+      finish(false);
+    }
   });
 }
 
