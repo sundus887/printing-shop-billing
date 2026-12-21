@@ -1042,7 +1042,7 @@ ipcMain.handle('pdf:save', async (e, payload) => {
   try {
     bw = new BrowserWindow({ 
       show: false, 
-      backgroundColor: '#0f1e44', 
+      backgroundColor: filename.startsWith('complete_ledger_') ? '#ffffff' : '#0f1e44', 
       webPreferences: { 
         contextIsolation: true, 
         nodeIntegration: false, 

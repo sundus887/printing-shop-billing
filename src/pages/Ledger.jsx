@@ -19,6 +19,21 @@ const ledgerQty = value => {
 };
 const ledgerAmount = value => value == null || value === '' ? '—' : money(value);
 
+// Display dates as DD-MM-YYYY without changing stored dates or chronological sorting.
+function formatLedgerDate(value) {
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime())) return '—';
+    return [String(value.getDate()).padStart(2, '0'), String(value.getMonth() + 1).padStart(2, '0'), String(value.getFullYear()).padStart(4, '0')].join('-');
+  }
+  const raw = String(value ?? '').trim();
+  if (!raw) return '—';
+  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/);
+  if (iso) return iso[3] + '-' + iso[2] + '-' + iso[1];
+  const dmy = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmy) return dmy[1].padStart(2, '0') + '-' + dmy[2].padStart(2, '0') + '-' + dmy[3];
+  return raw;
+}
+
 async function loadLedgerInvoiceDetails(api, statement, customerId, onProgress, isClosed) {
   const invoiceRows = statement.rows.filter(row => row.type === 'invoice');
   const details = new Map();
@@ -61,14 +76,14 @@ function makeContinuousLedgerGroups(statement) {
   const initialBalance = Number(statement.opening_balance ?? statement.previous_balance ?? 0);
   const byDate = new Map();
   for (const row of statement.rows) {
-    const day = String(row.date || '');
+    const day = String(row.date || '').slice(0, 10);
     if (!byDate.has(day)) byDate.set(day, []);
     byDate.get(day).push(row);
   }
   const ordered = [];
-  for (const day of [...byDate.keys()].sort()) {
+  for (const day of [...byDate.keys()].sort((a,b) => a.localeCompare(b))) {
     const rows = byDate.get(day);
-    const invoices = rows.filter(r => r.type === 'invoice');
+    const invoices = rows.filter(r => r.type === 'invoice').sort((a,b) => Number(a.id) - Number(b.id));
     const payments = rows.filter(r => r.type === 'payment');
     const used = new Set();
     for (const invoice of invoices) {
@@ -119,7 +134,7 @@ function buildItemizedLedgerHTML(statement, details, customer, period, generated
   const name = customer.name || 'Customer';
   const phone = customer.phone || '';
   const range = period.from || period.to
-    ? (period.from || 'Start') + ' to ' + (period.to || 'End')
+    ? (period.from ? formatLedgerDate(period.from) : 'Start') + ' to ' + (period.to ? formatLedgerDate(period.to) : 'End')
     : 'Full history';
   const invoiceCount = statement.rows.filter(r => r.type === 'invoice').length;
   const paymentCount = statement.rows.filter(r => r.type === 'payment').length;
@@ -131,7 +146,7 @@ function buildItemizedLedgerHTML(statement, details, customer, period, generated
         <colgroup><col style="width:17%"><col style="width:17%"><col style="width:49%"><col style="width:17%"></colgroup>
         <thead><tr><th>Date</th><th>Method</th><th>Reference / Notes</th><th class="right">Received (PKR)</th></tr></thead>
         <tbody>${payments.map(p => `<tr>
-          <td>${e(p.date || '—')}</td><td>${e(p.method || '—')}</td>
+          <td>${e(formatLedgerDate(p.date))}</td><td>${e(p.method || '—')}</td>
           <td>${e(p.ref || '—')}${p.invoice_ref ? ' · ' + e(p.invoice_ref) : ''}${p.notes ? '<div class="item-note">' + e(p.notes) + '</div>' : ''}</td>
           <td class="right credit">${money(p.credit)}</td>
         </tr>`).join('')}</tbody>
@@ -158,6 +173,7 @@ function buildItemizedLedgerHTML(statement, details, customer, period, generated
     if (!record) throw new Error('Missing details for invoice ' + (row.ref || row.id));
     const inv = record.invoice;
     const items = record.items;
+    const normalizeParticular = value => String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
     const itemRows = items.map((item, index) => {
       const length = Number(item.length);
       const width = Number(item.width);
@@ -165,9 +181,14 @@ function buildItemizedLedgerHTML(statement, details, customer, period, generated
         Number.isFinite(length) && length > 0 && Number.isFinite(width) && width > 0;
       const size = validSize ? ledgerQty(length) + ' ft × ' + ledgerQty(width) + ' ft' : '—';
       const area = validSize ? money(length * width) : '—';
+      const itemName = String(item.name ?? '').trim();
+      const itemNote = String(item.note ?? '').trim();
+      const particular = itemName || itemNote || 'Item';
+      // Show a name only once, but retain genuinely different saved notes.
+      const distinctNote = itemName && itemNote && normalizeParticular(itemName) !== normalizeParticular(itemNote) ? itemNote : '';
       return `<tr>
         <td class="center">${index + 1}</td>
-        <td><strong>${e(item.name || 'Item')}</strong>${item.note ? '<div class="item-note">' + e(item.note) + '</div>' : ''}</td>
+        <td><strong>${e(particular)}</strong>${distinctNote ? '<span class="particular-note"> — ' + e(distinctNote) + '</span>' : ''}</td>
         <td class="center">${e(size)}</td>
         <td class="center">${e(ledgerQty(item.qty))}</td>
         <td class="right">${e(area)}</td>
@@ -190,7 +211,7 @@ function buildItemizedLedgerHTML(statement, details, customer, period, generated
         <colgroup><col style="width:6%"><col style="width:30%"><col style="width:16%"><col style="width:8%"><col style="width:11%"><col style="width:12%"><col style="width:17%"></colgroup>
         <thead>
           <tr class="invoice-title"><th colspan="7">
-            <div class="invoice-heading"><div>Invoice # <strong class="invoice-ref">${e(row.ref || inv.invoice_no || ('INV-' + row.id))}</strong></div><div>Date <strong>${e(row.date || inv.date || '—')}</strong></div></div>
+            <div class="invoice-heading"><div>Invoice # <strong class="invoice-ref">${e(row.ref || inv.invoice_no || ('INV-' + row.id))}</strong></div><div>Date <strong>${e(formatLedgerDate(row.date || inv.date))}</strong></div></div>
           </th></tr>
           <tr class="column-head"><th>S.No.</th><th>Particulars</th><th>Size</th><th>Qty</th><th class="right">SqFt</th><th class="right">Rate</th><th class="right">Amount</th></tr>
         </thead>
@@ -208,45 +229,46 @@ function buildItemizedLedgerHTML(statement, details, customer, period, generated
 <style>
   :root{--navy:#1f3a8a;--light:#e5f0fa;--ink:#17223a;--line:#cbd5e1;--green:#2e7d32}
   *{box-sizing:border-box}
-  body{margin:0;background:#eef2f8;color:var(--ink);font:13px/1.38 Arial,sans-serif}
-  .paper{max-width:210mm;margin:22px auto;background:#fff;padding:13mm 12mm;border-top:4px solid var(--navy);box-shadow:0 2px 14px #1f3a8a18}
-  .report-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;border-bottom:2px solid var(--navy);padding-bottom:12px;margin-bottom:14px}
+  body{margin:0;background:#fff;color:var(--ink);font:13px/1.30 Arial,sans-serif}
+  .paper{max-width:210mm;margin:12px auto;background:#fff;padding:9mm 10mm}
+  .report-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;border-bottom:1px solid var(--line);padding-bottom:8px;margin-bottom:9px}
   h1{font-size:24px;line-height:1.14;letter-spacing:.2px;color:var(--navy);margin:0 0 8px}
   .client-name{font-size:16px;font-weight:700;margin-bottom:3px;overflow-wrap:anywhere}
   .meta{font-size:12px;color:#475569}
   .right{text-align:right}.center{text-align:center}
-  .invoice-block{margin:0 0 18px;padding:0 0 16px;border-bottom:2px solid #dbe5f2}
+  .invoice-block{margin:0 0 11px;padding:0 0 9px;border-bottom:1px solid #dbe5f2}
   table{width:100%;border-collapse:collapse}
   table.items{table-layout:fixed}
-  .items th,.items td{padding:7px 7px;border:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+  .items th,.items td{padding:4px 5px;border:1px solid var(--line);vertical-align:middle;overflow-wrap:anywhere}
   .items th{font-size:11px;color:var(--navy);background:var(--light);font-weight:700;text-align:center}
   .items th:nth-child(2){text-align:left}
   .items th.right{text-align:right}
   .items td{font-size:12px}
   .items td.right,.items th.right{white-space:nowrap}
-  .items tr.invoice-title th{padding:10px 0;background:#fff;border:0;font-size:13px;color:#1f2937}
+  .items tr.invoice-title th{padding:5px 0;background:#fff;border:0;font-size:13px;color:#1f2937}
   .invoice-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left}
-  .invoice-ref{display:inline-block;color:var(--navy);background:#e5f0fa;border:1px solid #b7cbe4;padding:3px 7px;border-radius:5px}
-  .invoice-foot{display:flex;justify-content:space-between;gap:16px;margin-top:9px;align-items:flex-start}
-  .invoice-note{font-size:12px;overflow-wrap:anywhere;margin-top:7px}
+  .invoice-ref{display:inline-block;color:var(--navy);background:#e5f0fa;border:1px solid #b7cbe4;padding:2px 5px;border-radius:4px}
+  .invoice-foot{display:flex;justify-content:space-between;gap:12px;margin-top:5px;align-items:flex-start}
+  .invoice-note{font-size:12px;overflow-wrap:anywhere;margin-top:4px}
+  .particular-note{font-size:inherit;color:#526179;white-space:normal;overflow-wrap:anywhere}
   .item-note,.notes{font-size:11px;color:#526179;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:3px}
   .amounts{width:49%;font-size:12px}
-  .amounts td{border:1px solid var(--line);padding:6px 8px}
+  .amounts td{border:1px solid var(--line);padding:4px 6px}
   .amounts td:last-child{text-align:right;white-space:nowrap}
   .balance-row{background:#e8effa;font-weight:700;color:var(--navy)}
   .payment-block{margin:0 0 18px;border:1px solid #b6d4ba;border-left:4px solid var(--green);border-radius:4px;padding:10px 12px;background:#f5faf5}
   .payment-heading{display:flex;justify-content:space-between;gap:8px;color:#21672a;margin-bottom:7px}
-  .payment-list{margin-top:9px}
+  .payment-list{margin-top:5px}
   .payment-label{font-size:12px;font-weight:700;color:var(--green);margin:0 0 4px;break-after:avoid}
   .payment-table{table-layout:fixed;font-size:11px}
-  .payment-table th,.payment-table td{padding:5px 6px;border:1px solid #cbdccc;text-align:left;overflow-wrap:anywhere;vertical-align:top}
+  .payment-table th,.payment-table td{padding:3px 5px;border:1px solid #cbdccc;text-align:left;overflow-wrap:anywhere;vertical-align:top}
   .payment-table th{background:#edf6ee;color:#28682d;white-space:normal}
   .payment-table td.right,.payment-table th.right{text-align:right;white-space:nowrap}
   .adjustments{color:#526179;font-size:11px;margin-top:5px;display:flex;gap:12px;flex-wrap:wrap}
   .credit{color:var(--green)}
   .sep{margin:0 6px;color:#74869e}
   .empty{padding:12px;text-align:center;color:#526179}
-  .final-summary{border:1px solid var(--navy);border-radius:4px;padding:12px;margin-top:18px}
+  .final-summary{border:1px solid var(--line);border-radius:4px;padding:9px;margin-top:11px}
   .final-summary h2{font-size:16px;margin:0 0 9px;color:var(--navy)}
   .final-summary td{padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px}
   .final-summary td:last-child{text-align:right;white-space:nowrap}
@@ -256,10 +278,10 @@ function buildItemizedLedgerHTML(statement, details, customer, period, generated
   button{font:inherit;padding:9px 16px;color:var(--navy);background:white;border:1px solid #c3cee2;border-radius:6px;font-weight:600;cursor:pointer}
   button.primary{color:#fff;background:var(--navy);border-color:var(--navy)}
   button:disabled{opacity:.55;cursor:wait}
-  @page{size:A4;margin:12mm}
+  @page{size:A4;margin:8mm;background:#fff}
   @media print{
-    html,body{width:auto;height:auto;background:white}
-    body{font-size:11px;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+    html,body{width:auto;height:auto;background:#fff!important}
+    body{font-size:11px;line-height:1.25;print-color-adjust:exact;-webkit-print-color-adjust:exact}
     .paper{max-width:none;width:auto;box-shadow:none;border:0;margin:0;padding:0}
     .toolbar{display:none!important}
     .report-header,.invoice-foot,.final-summary,.footer{break-inside:avoid;page-break-inside:avoid}
@@ -267,18 +289,21 @@ function buildItemizedLedgerHTML(statement, details, customer, period, generated
     .items tr,.payment-table tr{break-inside:avoid;page-break-inside:avoid}
     .items tr.invoice-title{break-after:avoid}
     .invoice-block{break-inside:auto;page-break-inside:auto}
-    .items th,.items td{padding:5px 5px}
+    .items th,.items td{padding:2.5px 4px}
     .items td{font-size:10.5px}
     .items th{font-size:10px}
-    .items tr.invoice-title th{font-size:12px}
+    .items tr.invoice-title th{font-size:12px;padding:4px 0}
     .amounts,.invoice-note,.payment-table{font-size:11px}
-    .amounts td{padding:4px 6px}
-    .invoice-block{margin-bottom:13px;padding-bottom:11px}
-    .payment-block{margin-bottom:13px}
+    .amounts td{padding:3px 5px}
+    .invoice-block{margin-bottom:8px;padding-bottom:6px}
+    .payment-block{margin-bottom:8px;padding:7px 9px}
+    .payment-table th,.payment-table td{padding:2.5px 4px}
+    .item-note,.notes{margin-top:2px}
+    .final-summary td{padding:4px 6px}
   }
   @media screen and (max-width:700px){
     .paper{margin:0;padding:10px}
-    .items td,.items th{padding:5px 3px;font-size:10px}
+    .items td,.items th{padding:3px 3px;font-size:10px}
     .items td.right{white-space:normal}
     .amounts{width:55%}
   }
@@ -287,7 +312,7 @@ function buildItemizedLedgerHTML(statement, details, customer, period, generated
 <main class="paper">
   <header class="report-header">
     <div><h1>CLIENT LEDGER</h1><div class="client-name">${e(name)}</div>${phone ? '<div>Mobile: ' + e(phone) + '</div>' : ''}</div>
-    <div class="right meta"><strong>Period: ${e(range)}</strong><div>Generated: ${e(generatedAt.toLocaleDateString('en-GB'))}</div><div>${invoiceCount} invoices · ${paymentCount} payments</div><div>Currency: PKR</div></div>
+    <div class="right meta"><strong>Period: ${e(range)}</strong><div>Generated: ${e(formatLedgerDate(generatedAt))}</div><div>${invoiceCount} invoices · ${paymentCount} payments</div><div>Currency: PKR</div></div>
   </header>
   ${sections || '<div class="empty">No transactions recorded for this period.</div>'}
   <section class="final-summary"><h2>Complete Ledger Summary</h2>
@@ -835,7 +860,7 @@ export default function Ledger(){
           <div>
             <div className="title">{hasSelection ? activeName + ' — Complete Ledger' : 'Transaction History'}</div>
             <div className="text-xs opacity-70">
-              {hasSelection ? (period.from || period.to ? (period.from || 'Start') + ' to ' + (period.to || 'End') : 'All time · Full history') : 'Select a customer or click View Complete Ledger.'}
+              {hasSelection ? (period.from || period.to ? (period.from ? formatLedgerDate(period.from) : 'Start') + ' to ' + (period.to ? formatLedgerDate(period.to) : 'End') : 'All time · Full history') : 'Select a customer or click View Complete Ledger.'}
               {ledger ? ' · ' + ledger.rows.length + ' transactions' : ''}
             </div>
           </div>
@@ -895,7 +920,7 @@ export default function Ledger(){
                   </tr>
                   {ledger.rows.map((r, idx) => (
                     <tr key={r.type + '-' + (r.id ?? idx)} className="border-b border-[rgba(31,58,138,0.10)] hover:bg-slate-50">
-                      <td className="px-3 py-3 whitespace-nowrap">{r.date || '—'}</td>
+                      <td className="px-3 py-3 whitespace-nowrap">{formatLedgerDate(r.date)}</td>
                       <td className="px-3 py-3"><span className={`badge ${r.type === 'invoice' ? 'badge-red' : 'badge-green'}`}>{r.type.toUpperCase()}</span></td>
                       <td className="px-3 py-3 whitespace-nowrap">{r.ref || '—'}</td>
                       <td className="px-3 py-3">{r.method || '—'}</td>
